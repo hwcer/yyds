@@ -13,6 +13,7 @@ import (
 	"github.com/hwcer/cosrpc/selector"
 	"github.com/hwcer/gateway/gwcfg"
 	"github.com/hwcer/logger"
+	"github.com/hwcer/yyds/options"
 	"github.com/smallnest/rpcx/share"
 )
 
@@ -92,11 +93,15 @@ func (this *Context) Send(path string, v any, req values.Metadata) {
 // Broadcast 全服广播：推给选定网关上所有**已选角**的会话，不建频道房间、无需 Join。
 // 与 Channel.Broadcast(频道房间)相对；序列化默认按本次请求协商(同 Send)，
 // req 显式指定 Content-Type 时以 req 为准。漏收无害，失败留痕不报错。
+//
+// 带本服 sid(_rpc_srv_sid)：共享网关一个进程服务多服，网关的 broadcast 据此
+// 只发本服会话——不带会跨服误投(它服玩家收到本服的运营公告)。
 func (this *Context) Broadcast(path string, v any, req values.Metadata) {
 	if req == nil {
 		req = values.Metadata{}
 	}
 	req[gwcfg.ServiceMessagePath] = path
+	req[selector.MetaDataServerId] = strconv.Itoa(int(options.Game.Sid))
 	if _, ok := req[binder.HeaderContentType]; !ok {
 		req[binder.HeaderContentType] = this.Binder(binder.HeaderAccept, binder.HeaderContentType).Name()
 	}
