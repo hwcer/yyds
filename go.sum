@@ -150,6 +150,8 @@ github.com/hwcer/cosgo v1.8.4-0.20261119055727-e4575e8dbad4 h1:RzNYKeAN2BREUcr4S
 github.com/hwcer/cosgo v1.8.4-0.20261119055727-e4575e8dbad4/go.mod h1:NbT/COc/u9IKPOyTK+xvMdvGg+EiqJwVSzRo1PK99MI=
 github.com/hwcer/cosmo v1.4.2-0.20260929012606-ae42feef5451 h1:Kgo0IfagYHjzmeD2604IMlVsebVhCyBen0Hubc4NkmE=
 github.com/hwcer/cosmo v1.4.2-0.20260929012606-ae42feef5451/go.mod h1:k6zw/tc/C05bwK4kLYzozWUgxmWaABc3FPcPJBvDgjI=
+github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1 h1:slNyTcJlwQrSkocoE5tSLE8BhePKSU99TMiszAL0ZF4=
+github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1/go.mod h1:/6kLemzuc0/alwGFqE/BZ9p3gGdTNswrXfH831MhydA=
 github.com/hwcer/cosnet v1.4.5-0.20261027030759-aa87477aba95 h1:QBBjDMbARoyF81W/7tzGNkGhxqBWTnHYCe1tG4wgx08=
 github.com/hwcer/cosnet v1.4.5-0.20261027030759-aa87477aba95/go.mod h1:hbCdK14G3lJsDZgStNhBzErXWoYxFl/uOXPFAv2p+RA=
 github.com/hwcer/cosrpc v1.4.3-0.20261027030819-878f11143586 h1:3cD6rE1FefTs5b0GqwCtXoP7G9BIvHk5oRsujr9QRrQ=

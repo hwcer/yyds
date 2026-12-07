@@ -6,7 +6,7 @@ require (
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
 	github.com/hwcer/cosgo v1.8.4-0.20261119055727-e4575e8dbad4
-	github.com/hwcer/cosmo v1.4.2-0.20260929012606-ae42feef5451
+	github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1
 	github.com/hwcer/cosnet v1.4.5-0.20261027030759-aa87477aba95
 	github.com/hwcer/cosrpc v1.4.3-0.20261027030819-878f11143586
 	github.com/hwcer/cosweb v1.4.3-0.20260929012600-447d045d32bc
