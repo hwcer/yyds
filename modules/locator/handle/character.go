@@ -30,7 +30,8 @@ func (this *character) Count(c *cosrpc.Context) any {
 		return c.Error("guid required")
 	}
 	var n int64
-	if tx := db.Model(&model.Character{}).Count(&n, "guid = ?", guid); tx.Error != nil {
+	//已删除角色不计入:这是创角上限的判定口径,软删除的角色应释放名额
+	if tx := db.Model(&model.Character{}).Count(&n, "guid = ? AND status != ?", guid, model.CharacterStatusDeleted); tx.Error != nil {
 		return c.Error(tx.Error)
 	}
 	return n
@@ -42,7 +43,8 @@ func (this *character) Find(c *cosrpc.Context) any {
 		return c.Error("guid required")
 	}
 	var rows []*model.Character
-	if tx := db.Order("update", -1).Find(&rows, "guid = ?", guid); tx.Error != nil {
+	//已删除角色不出现在账号角色列表(选角界面);Locked 保留返回,由调用方标记展示
+	if tx := db.Order("update", -1).Where("status != ?", model.CharacterStatusDeleted).Find(&rows, "guid = ?", guid); tx.Error != nil {
 		return c.Error(tx.Error)
 	}
 	return rows
@@ -86,11 +88,19 @@ func (this *character) Gets(c *cosrpc.Context) any {
 		return c.Error(fmt.Sprintf("too many uids: %d > %d", len(args.Uids), charactersMax))
 	}
 	var rows []*model.Character
-	tx := db.Select("_id", "sid", "online", "update", "attach")
+	tx := db.Select("_id", "sid", "online", "update", "status", "attach")
 	if tx = tx.Find(&rows, args.Uids); tx.Error != nil {
 		return c.Error(tx.Error)
 	}
-	return rows
+	//已删除角色不进社交列表(公会成员/好友/申请);Locked 保留并带 status 下发,
+	//由调用方决定展示方式。≤200 行内存过滤,不值得为它拼复合查询
+	r := make([]*model.Character, 0, len(rows))
+	for _, v := range rows {
+		if v.Status != model.CharacterStatusDeleted {
+			r = append(r, v)
+		}
+	}
+	return r
 }
 
 func (this *character) Create(c *cosrpc.Context) any {

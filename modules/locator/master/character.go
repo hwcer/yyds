@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/hwcer/cosgo/registry"
+	"github.com/hwcer/cosgo/times"
 	"github.com/hwcer/cosgo/values"
 	"github.com/hwcer/cosmo"
 	"github.com/hwcer/cosweb"
@@ -44,7 +45,7 @@ var characterAllowedTimeFields = map[string]bool{
 	"create": true, "online": true,
 }
 
-func (this *Character) Page(c *cosweb.Context) interface{} {
+func (this *Character) Page(c *cosweb.Context) any {
 	args := &CharacterPageArgs{}
 	if err := c.Bind(args); err != nil {
 		return err
@@ -54,10 +55,14 @@ func (this *Character) Page(c *cosweb.Context) interface{} {
 	if args.Sid != 0 {
 		tx = tx.Where("sid = ?", args.Sid)
 	}
-	args.Paging.Init(100)
+	args.Paging.Init(1000)
 	if args.Key != "" && args.Value != "" {
 		if !characterAllowedKeys[args.Key] {
 			return values.Errorf(0, "invalid query key: %s", args.Key)
+		}
+		//🔴 查询按 bson 名:json 的 uid 映射的是 _id,直接拿 "uid" 查匹配不到字段
+		if args.Key == "uid" {
+			args.Key = "_id"
 		}
 		tx = tx.Where(fmt.Sprintf("%s = ?", args.Key), args.Value)
 	}
@@ -78,8 +83,11 @@ func (this *Character) Page(c *cosweb.Context) interface{} {
 	return args.Paging
 }
 
-// Find 根据guid查询角色列表
-func (this *Character) Find(c *cosweb.Context) interface{} {
+// Find 根据guid查询角色列表。
+//
+// 刻意**不过滤**状态:管理端要看全量(含已删除/锁定,便于核对与恢复操作);
+// 业务侧的同名接口(handle/character.go Find)才隐藏已删除
+func (this *Character) Find(c *cosweb.Context) any {
 	guid := c.GetString("guid")
 	if guid == "" {
 		return values.Errorf(0, "guid is required")
@@ -91,4 +99,44 @@ func (this *Character) Find(c *cosweb.Context) interface{} {
 		return values.Error(tx.Error)
 	}
 	return reply
+}
+
+// SetStatus 设置角色状态(管理端:锁定/解锁/软删除/恢复)。
+//
+// 状态的唯一写入口——Update(handle 侧)只回写 update/attach,业务请求带不动 status;
+// 锁定与删除是运营决策,只能从管理端来。恢复(置回 None)同样走这里。
+type CharacterStatusArgs struct {
+	Uid    string                `json:"uid"`
+	Status model.CharacterStatus `json:"status"`
+}
+
+func (this *Character) SetStatus(c *cosweb.Context) any {
+	args := &CharacterStatusArgs{}
+	if err := c.Bind(args); err != nil {
+		return err
+	}
+	if args.Uid == "" {
+		return values.Errorf(0, "uid is required")
+	}
+	switch args.Status {
+	case model.CharacterStatusNone, model.CharacterStatusLocked, model.CharacterStatusDeleted:
+	default:
+		return values.Errorf(0, "invalid status: %d", args.Status)
+	}
+	u := map[string]any{
+		"status": args.Status,
+		"update": times.Now().Unix(),
+	}
+	//🔴 先查后改:Update 的 RowsAffected 是 ModifiedCount,重设同值时为 0——
+	//拿它判 not found 会把幂等重设误报成"角色不存在"。管理端操作,多一次主键点查无妨
+	v := &model.Character{}
+	if tx := db.Select("_id").Find(v, args.Uid); tx.Error != nil {
+		return values.Error(tx.Error)
+	} else if tx.RowsAffected == 0 {
+		return values.Errorf(0, "character not found: %s", args.Uid)
+	}
+	if tx := db.Model(&model.Character{}).Where("_id = ?", args.Uid).Update(u); tx.Error != nil {
+		return values.Error(tx.Error)
+	}
+	return true
 }
