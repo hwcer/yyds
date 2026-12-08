@@ -83,10 +83,8 @@ func (this *Character) Page(c *cosweb.Context) any {
 	return args.Paging
 }
 
-// Find 根据guid查询角色列表。
-//
-// 刻意**不过滤**状态:管理端要看全量(含已删除/锁定,便于核对与恢复操作);
-// 业务侧的同名接口(handle/character.go Find)才隐藏已删除
+// Find 根据guid查询角色列表,隐藏已删除(账号视图,与业务侧 handle.Find 同口径)。
+// 管理端要定位/恢复已删除角色走 Page(guid 是等值过滤白名单键,能搜到全量)→ Status
 func (this *Character) Find(c *cosweb.Context) any {
 	guid := c.GetString("guid")
 	if guid == "" {
@@ -94,14 +92,14 @@ func (this *Character) Find(c *cosweb.Context) any {
 	}
 	reply := make([]*model.Character, 0)
 	tx := db.Order("update", -1)
-	tx = tx.Where("guid = ?", guid).Find(&reply)
+	tx = tx.Where("guid = ? AND status != ?", guid, model.CharacterStatusDeleted).Find(&reply)
 	if tx.Error != nil {
 		return values.Error(tx.Error)
 	}
 	return reply
 }
 
-// SetStatus 设置角色状态(管理端:锁定/解锁/软删除/恢复)。
+// Status 设置角色状态(管理端:锁定/解锁/软删除/恢复)。
 //
 // 状态的唯一写入口——Update(handle 侧)只回写 update/attach,业务请求带不动 status;
 // 锁定与删除是运营决策,只能从管理端来。恢复(置回 None)同样走这里。
@@ -110,7 +108,7 @@ type CharacterStatusArgs struct {
 	Status model.CharacterStatus `json:"status"`
 }
 
-func (this *Character) SetStatus(c *cosweb.Context) any {
+func (this *Character) Status(c *cosweb.Context) any {
 	args := &CharacterStatusArgs{}
 	if err := c.Bind(args); err != nil {
 		return err
