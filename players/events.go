@@ -15,6 +15,7 @@ const (
 	EventReconnect
 	EventDisconnect
 	EventOffline
+	EventDeadline //会话截止到点(实名防沉迷),daemon 踢线时发出;业务侧在此落"下次可登录时间"一类的档案
 )
 
 // -100 段为框架保留（上面的玩家生命周期）；业务自定义系统事件在自定义段

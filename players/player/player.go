@@ -65,6 +65,7 @@ type Player struct {
 	uid       string
 	key       string              //map key，空值时 Key() 返回 uid
 	heartbeat atomic.Int64        //最后心跳时间,daemon 与业务协程并发读写,必须原子操作
+	deadline  atomic.Int64        //会话截止时刻(Unix秒,0=不限),daemon 扫描与业务协程并发读写,必须原子操作
 	Pending   Pending             //待发送的 Operator 暂存区(跨玩家场景让出锁前 Submit 出来的)
 	Login     int64               //登录时间
 	mutex     sync.Mutex          //玩家锁,见类型注释的加锁契约;经 Lock/Unlock 访问
@@ -271,6 +272,18 @@ func (p *Player) Connected() bool {
 // Heartbeat 获取最后心跳时间
 func (p *Player) Heartbeat() int64 {
 	return p.heartbeat.Load()
+}
+
+// Deadline 会话截止时刻(Unix 秒),0 表示不限制。到点由 players daemon 强制下线
+// (实名防沉迷的未成年人会话):在线的经 daemon 踢线,掉线宽限期内的在 Connected
+// 入口被拦。业务侧设置后通常随 S2COAuth 下发同值供客户端做到点前提醒,以本值为准。
+func (p *Player) Deadline() int64 {
+	return p.deadline.Load()
+}
+
+// SetDeadline 设置会话截止时刻,t <= 0 表示清除限制
+func (p *Player) SetDeadline(t int64) {
+	p.deadline.Store(t)
 }
 
 // KeepAlive 保持在线,t 为 0 时取当前时间

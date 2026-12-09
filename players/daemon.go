@@ -29,6 +29,12 @@ func Connected(p *player.Player, meta values.Metadata) (err error) {
 		return errors.New("gateway is empty")
 	}
 
+	//会话截止(实名防沉迷)到点后拒绝一切激活:在线的由 worker 的 deadlineKick 踢,
+	//掉线宽限期内试图重连/复活的在这里拦——不拦的话断线玩家可以踩着截止时刻复活
+	if d := p.Deadline(); d > 0 && times.Now().Unix() >= d {
+		return errors.ErrLoginWaiting
+	}
+
 	//上线前先确保数据就绪。Connected 只管"算不算在线",数据一向由 Loading 负责;
 	//正常登录路径(Login = Load(lazy=false) + Connected)早已加载过,Loading 幂等、零成本。
 	//这里兜的是懒加载对象(批量锁 / Load(lazy=true) 建的)被直接激活的情况——没有这一步就会出现
@@ -78,6 +84,18 @@ func Connected(p *player.Player, meta values.Metadata) (err error) {
 	playersOnline.Add(1)
 	Emit(p, EventConnect)
 	return
+}
+
+// deadlineKick 会话截止到点强制下线锁内执行体（实名防沉迷）。
+// 与 disconnect 的差别:不等心跳超时、不给断线重连留宽限——Terminate 置拒绝态后
+// 发 EventDeadline 交业务收尾(断开网关连接、落"下次可登录时间"一类的档案都在
+// 那里做,框架不掺网关动作)。Terminated 之后的释放走 daemon 既有的 released
+// 通道(不等超时)。
+func deadlineKick(p *player.Player) {
+	if !Terminate(p) {
+		return
+	}
+	Emit(p, EventDeadline)
 }
 
 // disconnect 锁内执行体（worker 任务包与 shutdown runLocked 共用，见 migrate.go）。
@@ -174,6 +192,13 @@ func worker() {
 	}
 	manage.Range(func(_ string, p *player.Player) bool {
 		tot += 1
+		//会话截止(实名防沉迷)优先于一切常规状态迁移:在线与掉线宽限期内的到点即踢,
+		//不给断线玩家留"踩着截止时刻重连复活"的窗口。Denied(已踢/已释放)不再投递;
+		//Offline 之后本就只剩"重新登录"一条复活路,由 Connected 入口的同款检查拦
+		if d := p.Deadline(); d > 0 && now >= d && !p.Denied() {
+			add(p, deadlineKick)
+			return true
+		}
 		switch atomic.LoadInt32(&p.Status) {
 		case player.StatusNone, player.StatusOffline:
 			if p.Heartbeat() < offlineTime {
