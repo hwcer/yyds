@@ -7,10 +7,10 @@ require (
 	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
 	github.com/hwcer/cosgo v1.8.4-0.20261119055727-e4575e8dbad4
 	github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1
-	github.com/hwcer/cosnet v1.4.5-0.20261027030759-aa87477aba95
+	github.com/hwcer/cosnet v1.4.5-0.20261215071011-57a3b608ed86
 	github.com/hwcer/cosrpc v1.4.3-0.20261027030819-878f11143586
 	github.com/hwcer/cosweb v1.4.3-0.20260929012600-447d045d32bc
-	github.com/hwcer/gateway v0.2.3-0.20261014110556-ab7c418dd1df
+	github.com/hwcer/gateway v0.2.3-0.20261215071247-98ad3584ccbd
 	github.com/hwcer/logger v0.2.9-0.20260929015922-b9e86c661538
 	github.com/hwcer/pubsub v0.0.0-20260928130025-91840971fde7
 	github.com/hwcer/pubsub/transport v0.0.0-20260920082343-816f154f6954
