@@ -146,8 +146,8 @@ github.com/hashicorp/mdns v1.0.1/go.mod h1:4gW7WsVCke5TE7EPeYliwHlRUyBtfCwuFwuMg
 github.com/hashicorp/memberlist v0.2.2/go.mod h1:MS2lj3INKhZjWNqd3N0m3J+Jxf3DAOnAH9VT3Sh9MUE=
 github.com/hashicorp/serf v0.9.5/go.mod h1:UWDWwZeL5cuWDJdl0C6wrvrUwEqtQ4ZKBKKENpqIUyk=
 github.com/hpcloud/tail v1.0.0/go.mod h1:ab1qPbhIpdTxEkNHXyeSf5vhxWSCs/tWer42PpOxQnU=
-github.com/hwcer/cosgo v1.8.4-0.20261216024447-a8dd708b4f88 h1:16dt4QCRhVtcGyahPQxjFP3lQ2+LmhAUbeWEBg6olZQ=
-github.com/hwcer/cosgo v1.8.4-0.20261216024447-a8dd708b4f88/go.mod h1:HJR0PvlabrMd6L62FZVQMIhbMVUnxCe2OFFI9tQ7MLE=
+github.com/hwcer/cosgo v1.8.4-0.20261216070614-2511be9e7bab h1:O2AGEp3ulMk7+tIP6svSDfLfAu6q/ClEkT2CQyckVoY=
+github.com/hwcer/cosgo v1.8.4-0.20261216070614-2511be9e7bab/go.mod h1:HJR0PvlabrMd6L62FZVQMIhbMVUnxCe2OFFI9tQ7MLE=
 github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1 h1:slNyTcJlwQrSkocoE5tSLE8BhePKSU99TMiszAL0ZF4=
 github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1/go.mod h1:/6kLemzuc0/alwGFqE/BZ9p3gGdTNswrXfH831MhydA=
 github.com/hwcer/cosnet v1.4.5-0.20261215071011-57a3b608ed86 h1:2ZthowNv01nLjrp/bhJT56jHLBXxld6l9W/c2Bcdmfw=

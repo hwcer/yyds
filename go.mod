@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
-	github.com/hwcer/cosgo v1.8.4-0.20261216024447-a8dd708b4f88
+	github.com/hwcer/cosgo v1.8.4-0.20261216070614-2511be9e7bab
 	github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1
 	github.com/hwcer/cosnet v1.4.5-0.20261215071011-57a3b608ed86
 	github.com/hwcer/cosrpc v1.4.3-0.20261027030819-878f11143586
