@@ -19,6 +19,12 @@ type batchArgs struct {
 
 // newBatch 取得这批玩家的操作权限并执行 handle;done 在锁全部归还之后按序执行
 func newBatch(uid []string, args any, handle player.LockerHandle, done ...func()) (any, error) {
+	//整批从准入到归还算一次占用，包含排队。Call 超时只会发生在任务尚未执行时。
+	occupied.Add(1)
+	defer occupied.Add(-1)
+	if err := Available(); err != nil {
+		return nil, err
+	}
 	msg := &batchArgs{uid: uid, args: args, handle: handle}
 	l := &batch{done: done}
 	return w.Call(l.call, msg)

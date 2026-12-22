@@ -108,7 +108,7 @@ StatusNone(0) → StatusConnected(2) → StatusDisconnect(3) → StatusOffline(4
 
 ### 守护协程
 
-`daemon` 协程随 `Start()` 启动，每 `Heartbeat`（默认 5s）执行一次 `worker` 扫描，负责检测玩家状态变化和内存回收。定时器会扣除 `worker` 自身耗时，使扫描周期稳定在 `Heartbeat` 而非 `Heartbeat + worker 耗时`。服务关闭时自动执行 `shutdown` 保存所有玩家数据。
+`daemon` 协程随 `Start()` 启动，每 `Heartbeat`（默认 5s）执行一次 `worker` 扫描，负责检测玩家状态变化和内存回收。定时器会扣除 `worker` 自身耗时，使扫描周期稳定在 `Heartbeat` 而非 `Heartbeat + worker 耗时`。进入 `Stopping` 后不再扫描，保存流程见下文。
 
 `worker` 分两段：**先快照、后投递**。`ps.Range` 内只做状态判定并把待迁移玩家收进切片；Range 返回、`Manage` 读锁释放之后，再把 `disconnect` / `offline` / `released` 投给状态迁移执行池（见下方「状态迁移执行池」），daemon 自己只留一个不抢锁的 `recycling`。
 
@@ -176,14 +176,9 @@ Connected ──(ConnectedTime 120s 无心跳)──→ Disconnect    触发 Eve
 
 分批是因为每个脏玩家一次 BulkWrite——一次退潮把上千个的落库同时压给数据库不是好主意，状态迁移执行池的队列也吃不下。⚠ `ReleaseBatch` 的零值是致命的（一个都放不掉，内存只涨不跌），`Start` 里有兜底。一批放满了仍有积压时会打一条 `logger.Trace`，避免从监控指标上看像是「清不动」。
 
-释放过程：CAS 置 `StatusReleased`（接受 `StatusOffline` / `StatusTerminated`）→ 取玩家锁（等待在途业务调用结束）→ `Reset`（重置数据）→ `Unload`（销毁 Updater、清理内存）→ 解锁 → 从管理器中删除。如果 `Unload` 失败，状态还原成进来时那个，下次重试。
-
-顺序上有两个约束不能调换：
-
-- **必须持锁才能 `Unload`**：`Unload` 会把 `Updater` 置空，不加锁就可能在业务协程执行 `handle` 期间抽走它，对端 `defer Release()` 直接 nil panic。相应地 `Get` 也必须**先判 `Denied` 再 `Reset`**。
-- **CAS 放在取锁之前**：状态提前翻成 `StatusReleased`，后来的 `Get` 拿到锁就能立刻按拒绝态返回，不必排队等一把注定用不上的锁；而 `Unload` 仍在锁内，不会和正在跑的业务协程撞上。
-- **失败时不能硬编码还原成 `StatusOffline`**：`StatusTerminated` 退化成 `Offline` 会被 `Connected()` 复活，踢/封标记就丢了。
-- **`ps.Delete` 必须在解锁之后**：`Delete` 要取管理器写锁，持着玩家锁去抢它，会和"持管理器读锁等玩家锁"的一方成环（`shutdown` 的 `Range` 就是那一方）。这也是这段不能用 `defer` 解锁的原因。
+释放时先取玩家锁，再将 `StatusOffline` 或 `StatusTerminated` 通过 CAS 改为 `StatusReleased`。
+锁内完成 Reset、Unload 和管理器删除，失败还原原状态。管理器 Range 在读锁下复制指针，解锁后才执行回调，
+所以取玩家锁时不持有管理器读锁。已拿到旧指针的调用方取得玩家锁后必须先检查拒绝态。
 
 ### 状态迁移执行池
 
@@ -208,21 +203,14 @@ N 次「等锁 + DB 往返」首尾相接，**扫描周期直接被最慢的那�
 
 ### 优雅关闭
 
-收到退出信号时 `shutdown` 会：
+1. 进程进入 `phase.Stopping` 后拒绝新访问。装配层在 `EventTypStopping` 同步执行 `Flush()`，此时 scc 尚未取消。
+2. 单玩家访问、批量锁（含排队）、daemon 扫描与已投递的迁移任务均在执行前登记。等占用归零后取快照，补断线、离线事件，再按 `MigrateWorker` 并行释放。首次结果保存在 `FlushReport`，重复调用返回同一份只读报告。
+3. `FlushTimeout` 只限制等待在途工作的时间。若还有占用，批量锁的目标可能尚未入队或正在临时让锁，整批延后保存。scc 取消后，daemon 的 `shutdown` 排空迁移队列，等待归还，再对仍在管理器里的玩家补存。未收到事件时由 daemon 直接执行首次保存。补存和实际写库没有强制超时。
+4. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。首次超时明细与最终剩余量分开看，`Locked` 是 `Remaining` 的子集。调用方结合进程标识、部署编号、通知结果输出统一自检行。非 updater 写入方在每次提交前调用 `updater.MarkWrite()`。
 
-1. 翻转启动状态，此后所有请求返回 `ErrServerClosed`（兼作幂等守卫）
-2. `migrateWait()` 等执行池排空并退出 —— 那批在途任务正持着玩家锁在补下线事件、在落库
-3. `migrateDrain()` 兜底：ctx 触发时 daemon 可能正好在投递，而池已经退出，那批任务谁都不会碰
-4. `Range` **只做快照**，一个玩家锁都不碰
-5. 循环外补下线事件：`Connected → disconnect + offline`、`Disconnect → offline`、`None → CAS(Offline)`
-6. `releaseAll` 并行释放并等齐，返回未成功数并写进日志
-
-第 4 步是硬约束：`Range` 持有管理器读锁，而 `released` 要回头 `ps.Delete`（写锁）——
-在 `Range` 里抢玩家锁就会成环（这里持读锁等玩家锁，那把锁的持有者在等写锁）。
-"服务器都在关了哪还有锁"不成立：`scc` 的 ctx Done 不会让在途请求立刻结束。
-
-第 5 步用 CAS 而不是无条件 `Store(Offline)`：后者会把 `Released`（刚被池释放完）和
-`Terminated`（被踢，`released` 本就接受）一并抹掉。
+后台任务通过 `RunTask(ctx, f)` 同步执行一轮、`GoTask(f)` 异步执行一轮或 `TaskTicker(interval, f)` 定期执行。
+每轮都要先登记再判阶段，已进入的任务直到返回才解除占用。长期循环应按轮登记，不能把等待进程取消的整个循环计入在途。
+没有玩家容器的进程同样等待已登记任务。维护期间内部任务仍可运行。
 
 ## 配置参数
 
@@ -234,6 +222,7 @@ players.Options.OfflineTime    = 60   // Offline 状态进入回收站超时（�
 players.Options.MemoryPlayer   = 2000 // 常驻内存玩家数量
 players.Options.MemoryRelease  = 100  // 回收触发余量，缓存 >= MemoryPlayer + MemoryRelease 时开始清理
 players.Options.ReleaseBatch   = 100  // 每个 tick 释放一批的大小
+players.Options.FlushTimeout   = 30 * time.Second // 等待占用归零上限
 players.Options.MigrateWorker  = 4    // 状态迁移执行池并发度
 ```
 

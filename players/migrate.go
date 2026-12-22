@@ -111,12 +111,21 @@ func migratePost(t *migrateTask) bool {
 	if migrate == nil {
 		return false //没起 daemon(单元测试 / 无玩家容器的服务)
 	}
+	//从扫描交给执行池的任务跨越了 worker 返回点，必须在入队前独立登记。
+	occupied.Add(1)
 	select {
 	case migrate <- t:
 		return true
 	default:
+		occupied.Add(-1)
 		return false
 	}
+}
+
+// runQueued 与 migratePost 配对。同步执行的补下线和 releaseAll 不经过队列。
+func (t *migrateTask) runQueued() {
+	defer occupied.Add(-1)
+	t.run()
 }
 
 // migrateDrain 排空队列并就地执行,**停服专用**,必须在 migrateWait 之后调用
@@ -133,7 +142,7 @@ func migrateDrain() {
 	for {
 		select {
 		case t := <-migrate:
-			t.run()
+			t.runQueued()
 		default:
 			return
 		}
@@ -145,7 +154,7 @@ func migrateProcess(ctx context.Context) {
 	for {
 		select {
 		case t := <-migrate:
-			t.run()
+			t.runQueued()
 		case <-ctx.Done():
 			//🔴 收到停服信号**不能直接退**:队列里排着的都是已经判定过、正等着执行的状态迁移 ——
 			//disconnect/offline 欠着业务的下线事件(离线结算之类),released 欠着一次 BulkWrite。

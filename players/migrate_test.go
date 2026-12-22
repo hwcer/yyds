@@ -19,8 +19,10 @@ func TestMigratePostNeverBlocks(t *testing.T) {
 	old := migrate
 	t.Cleanup(func() { migrate = old })
 	migrate = make(chan *migrateTask, 2) //故意不起 worker:投满两个之后就该拒
+	defer migrateDrain()
 
-	if !migratePost(&migrateTask{}) || !migratePost(&migrateTask{}) {
+	p := player.New(testUid(90), false)
+	if !migratePost(&migrateTask{p: p}) || !migratePost(&migrateTask{p: p}) {
 		t.Fatal("队列没满就拒绝投递")
 	}
 	done := make(chan bool, 1)
@@ -95,7 +97,7 @@ func TestMigrateProcessDrainsOnStop(t *testing.T) {
 	var n int32
 	p := newInboxPlayer("t10")
 	for i := 0; i < 5; i++ {
-		migrate <- &migrateTask{p: p, handles: []migrateFunc{func(*player.Player) { atomic.AddInt32(&n, 1) }}}
+		migratePost(&migrateTask{p: p, handles: []migrateFunc{func(*player.Player) { atomic.AddInt32(&n, 1) }}})
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() //进入循环时 ctx 已经 Done,模拟"信号先到、队列还有货"
@@ -125,7 +127,7 @@ func TestMigrateDrain(t *testing.T) {
 	var n int32
 	dp := newInboxPlayer("t11")
 	for i := 0; i < 3; i++ {
-		migrate <- &migrateTask{p: dp, handles: []migrateFunc{func(*player.Player) { atomic.AddInt32(&n, 1) }}}
+		migratePost(&migrateTask{p: dp, handles: []migrateFunc{func(*player.Player) { atomic.AddInt32(&n, 1) }}})
 	}
 	migrateDrain()
 	if got := atomic.LoadInt32(&n); got != 3 {

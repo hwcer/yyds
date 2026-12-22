@@ -97,7 +97,7 @@ var handlerCaller server.HandlerCaller = func(node *registry.Node, sc *cosrpc.Co
 	//ServiceMetadataDeveloper,Player(已选角)这一级根本不带,而绝大多数游戏接口都走后者 ——
 	//按 metadata 判开发者对日常请求恒为假,是死逻辑。真要维护期间留后门,
 	//得走内网 RPC(不经过本函数)或另加显式标记,别拿 dev 凑合
-	if err = players.Serviceable(); err != nil {
+	if err = checkRoute(node); err != nil {
 		return c.reject(err)
 	}
 

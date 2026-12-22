@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hwcer/cosgo/binder"
+	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/times"
 	"github.com/hwcer/cosgo/values"
 	"github.com/hwcer/gateway/gwcfg"
@@ -151,6 +152,14 @@ func released(p *player.Player) {
 	if !atomic.CompareAndSwapInt32(&p.Status, status, player.StatusReleased) {
 		return
 	}
+	//Released 是卸载期间的拒绝态。Reset 或 Unload 抛出 panic 也必须还原，
+	//否则执行池 recover 后会把仍在管理器里的对象误报为释放成功。
+	defer func() {
+		if e := recover(); e != nil {
+			atomic.StoreInt32(&p.Status, status)
+			panic(e)
+		}
+	}()
 	p.Reset()
 	if err := p.Unload(); err != nil {
 		atomic.StoreInt32(&p.Status, status) //还原成进来时的状态,Terminated 不能退化成 Offline 被复活
@@ -161,6 +170,12 @@ func released(p *player.Player) {
 }
 
 func worker() {
+	//覆盖已经开始的扫描和投递。Stopping 后不再启动下一轮扫描。
+	occupied.Add(1)
+	defer occupied.Add(-1)
+	if !phase.Available() {
+		return
+	}
 	defer func() {
 		if e := recover(); e != nil {
 			logger.Debug("Players worker error:%v \n %v", e, string(debug.Stack()))
@@ -300,56 +315,39 @@ func daemon(ctx context.Context) {
 	}
 }
 
+// shutdown daemon 退出时的兜底(2026-12-22 F3 起两分支):
+//
+//	正常路径  EventTypStopping 已在 scc.Cancel 之前跑完 players.Flush(flushReport != nil)
+//	          ——这里只做增量残扫:等执行池排空后,把 Flush 之后才变可释放的尾巴
+//	          (Loading 转正、执行池遗留)再放一遍,逐玩家 CAS 幂等。
+//	防御路径  事件未触发(未到 Started 即退出等):直接调 Flush 完整保存,
+//	          幂等由 flushMu + flushReport 保证。
 func shutdown() {
-	//翻状态兼作幂等守卫:停服后 Serviceable 即刻拒绝一切请求,重复调用直接返回
-	if !playersState.CompareAndSwap(stateRunning, stateStopped) {
-		return
-	}
-	logger.Alert("收到退出信号，正在保存所有玩家数据")
-	start := times.Now()
-
-	//先等执行池排空退出:那批在途的迁移正持着玩家锁在补下线事件、在落库(见 migrateWait);
-	//再自己兜一次底 —— ctx 触发时 daemon 可能正好在投递,而池已经退出了(见 migrateDrain)。
+	//两条路径都先排空执行池，否则早期退出时最后一轮投递可能无人消费。
 	migrateWait()
 	migrateDrain()
-
-	//🔴 Range 内**只做快照**,一个玩家锁都不碰。
-	//
-	//Range 持有 Manage 读锁,而 disconnect/offline 要抢玩家锁并触发业务事件,released 还要
-	//回头 manage.Delete(写锁)。在 Range 里做迁移就会成环:这里持读锁等某个玩家锁,
-	//而那把玩家锁的持有者(在途请求,或执行池里还没跑完的 released)正在等写锁 ——
-	//"服务器都在关了哪还有锁"并不成立,scc 的 ctx Done 不会让在途请求立刻结束。
-	//worker() 的扫描阶段(见上面 175 行那段注释)就是为同一个理由把迁移全挪到 Range 外的。
-	var rel []*player.Player
-	manage.Range(func(_ string, p *player.Player) bool {
-		rel = append(rel, p)
-		return true
-	})
-
-	//离开 Manage 读锁之后再补下线事件,把玩家推到可释放态(released 只接受 Offline/Terminated)
-	for _, p := range rel {
-		switch atomic.LoadInt32(&p.Status) {
-		case player.StatusConnected:
-			runLocked(p, disconnect, offline)
-		case player.StatusDisconnect:
-			runLocked(p, offline)
-		case player.StatusNone:
-			//预加载进来、从未上线的玩家:没有下线事件要补,直接推到可释放态。
-			//🔴 用 CAS 不用 Store:原先这里是无条件 atomic.Store(Offline),会把
-			//Released(执行池刚释放完)和 Terminated(被踢,released 本就接受)一并抹掉 ——
-			//前者让已销毁的对象又走一遍释放流程,后者把踢人标记降级成普通离线。
-			atomic.CompareAndSwapInt32(&p.Status, player.StatusNone, player.StatusOffline)
+	flushMu.Lock()
+	report := flushReport
+	flushMu.Unlock()
+	if report == nil {
+		report = Flush()
+		if report.Occupied == 0 {
+			return
 		}
 	}
-
+	//首次超时的请求此时已收到取消信号。等归还后再取快照，避免遗漏排队期间新建的对象。
+	if report.Occupied > 0 {
+		for occupied.Load() > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	rel := collect()
+	if len(rel) == 0 {
+		return
+	}
 	//并行释放并等齐:每个脏玩家一次 BulkWrite,串行跑的话停服时间 = 玩家数 × 一次 DB 往返。
 	//不能借用执行池 —— 此刻 scc 的 ctx 已经 Done,池里的 worker 正在退出,见 releaseAll。
-	failed := releaseAll(rel)
-	//没释放成功的只可能是 StatusLocked(正在 Loading)或已经 Released 过的。
-	//必须留痕:停服时"有几个玩家没落库"是事后唯一能查的线索。
-	if failed > 0 {
-		logger.Alert("玩家数据保存完成:共 %d 个,其中 %d 个未能释放,耗时 %v", len(rel), failed, times.Now().Sub(start))
-	} else {
-		logger.Alert("玩家数据保存完成:共 %d 个,耗时 %v", len(rel), times.Now().Sub(start))
+	if failed := releaseAll(rel); failed > 0 {
+		logger.Alert("停服增量残扫:剩余 %d 个对象仍未释放", failed)
 	}
 }

@@ -17,12 +17,12 @@ var (
 )
 
 func Start() error {
-	//🔴 前置校验必须先于 CAS:翻成 stateRunning 后再失败,daemon/管理器都没起,
-	//状态却是"运行中",重试 Start 还会因 CAS 失败静默返回 nil——失败被永久吞掉
 	if options.Setting.GetRole == nil {
 		return errors.New("必须先设置 yyds/options.Setting.GetRole")
 	}
-	if !playersState.CompareAndSwap(stateStopped, stateRunning) {
+	//重复 Start 直接返回:已启动的事实=manage != nil(2026-12-22 F3 起不再自设
+	//状态位,生命周期跟随 cosgo phase)
+	if manage != nil {
 		return nil
 	}
 	//🔴 ReleaseBatch 的零值是**致命**的,与其它 Options 不同:一个玩家都放不掉,
@@ -102,17 +102,11 @@ func Terminate(p *player.Player) bool {
 // Get 获取在线玩家, 注意返回NIL时,加锁失败或者玩家未登录,已经对Player加锁
 // 不进行初始化，数据按需模式读写
 func Get(uid string, handle player.Handle) error {
-	if err := available(); err != nil {
-		return err
-	}
 	return get(uid, handle)
 }
 
 // Caller 同Get,但是允许传递参数
 func Caller(uid string, handle player.CallerHandle, args ...any) error {
-	if err := available(); err != nil {
-		return err
-	}
 	var cb = func(p *player.Player) error {
 		return handle(p, args...)
 	}
@@ -141,9 +135,6 @@ func Caller(uid string, handle player.CallerHandle, args ...any) error {
 // EventConnect),GM / 后台场景下那是一次假上线。它内部确实也会先 Loading,但那是为了
 // 保证"凡是 Connected 的玩家一定有数据"这条不变式,不是给别人当自愈入口用的。
 func Load(uid string, lazy bool, handle player.Handle) (err error) {
-	if err = available(); err != nil {
-		return err
-	}
 	return load(uid, false, lazy, handle)
 }
 
@@ -151,9 +142,6 @@ func Load(uid string, lazy bool, handle player.Handle) (err error) {
 // test 为 true 时用独立的测试对象(key "~uid"),不与真实玩家共用同一个对象;
 // 框架不替你开测试模式——要「只改内存不写库」,在 handle 里调 p.Updater.Testing(true)
 func Login(uid string, test bool, meta map[string]string, handle player.Handle) (err error) {
-	if err = available(); err != nil {
-		return err
-	}
 	err = load(uid, test, false, func(p *player.Player) error {
 		if e := Connected(p, meta); e != nil {
 			return e
@@ -178,9 +166,6 @@ func Login(uid string, test bool, meta map[string]string, handle player.Handle) 
 // 回调里拿到的是 player.Locker:每个玩家都有 Updater,不在内存的以懒加载建(不预拉)——
 // **读玩家数据时要假设玩家不在线**:读前 Select + Data,扫描报错,完整契约见 player.Locker 接口上的说明。
 func Locker(uid []string, args any, handle player.LockerHandle, done ...func()) (any, error) {
-	if err := available(); err != nil {
-		return nil, err
-	}
 	return newBatch(uid, args, handle, done...)
 }
 

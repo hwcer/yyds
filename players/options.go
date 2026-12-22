@@ -1,6 +1,8 @@
 package players
 
 import (
+	"time"
+
 	"github.com/hwcer/cosmo"
 )
 
@@ -54,6 +56,12 @@ var Options = struct {
 	//所以别按核数设,按库扛得住多少并发写来设。停服时的全量落库(releaseAll)用的也是这个值。
 	//日志里持续出现"状态迁移队列已满"就是该调大的信号。
 	MigrateWorker int
+
+	//FlushTimeout players.Flush 等待在途占用归零的上界。
+	//
+	//超时**不取消任何东西**(不强杀):只是停止等待,把未归零的占用记进 FlushReport——
+	//flush 卡住=要排查的信号,不是要绕过的障碍。零值兜底 30 秒。
+	FlushTimeout time.Duration
 }{
 	MemoryPlayer:  2000,
 	MemoryRelease: 100,
@@ -65,6 +73,7 @@ var Options = struct {
 	OfflineTime:    60,  //掉线多久进回收站
 
 	MigrateWorker: 4,
+	FlushTimeout:  time.Second * 30,
 }
 
 // Preload 预加载数据源。不实现则跳过预加载,玩家全部按需加载

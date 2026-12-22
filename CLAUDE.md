@@ -61,7 +61,7 @@ cosgo.EventTypLoaded             → players.Start（预加载活跃玩家）
 
 > ⚠ **不要把 master 下发的参数 merge 进 `options.Game.Values` 这类普通 map**。那套做法已从
 > 框架移除：master 推送写与玩家请求读并发访问会直接触发 Go 的 `concurrent map read and
-> write` fatal（进程直接挂，不是 panic recover 能兜的）。运营开关走 `players.Maintain()` /
+> write` fatal（进程直接挂，不是 panic recover 能兜的）。运营开关走 `phase.Maintain()` /
 > `players.Creatable()` 这类并发安全接口，其余走 `ServerStartHandle` 回调。
 
 > ⚠ **业务写的启动期自检，在 debug 模式下只告警、不拦启动**（`config.Reload` 的行为）。
@@ -72,6 +72,14 @@ cosgo.EventTypLoaded             → players.Start（预加载活跃玩家）
 > ⚠ `autoServerId()` 在未显式配 sid 时用 `utils.LocalIPv4()` 的后两段推导服务器编号。
 > 多网卡机器（装了 Docker / WSL）上可能选到 `172.x` 虚拟网卡，推出错误的 sid 且不报错。
 > **生产环境显式配 `[game].sid`。**
+
+## 停服与提前限制
+
+停服保存、后台任务和最终核对见 [players/README.md](players/README.md#优雅关闭)。
+客户端路由在启动期调用 `context.ClassifyRoutes(context.RouteOpen, "/game/handle/shop/buy")` 标注，路径取自 `Service.Paths()`。
+测试调用 `context.CheckRouteClasses()` 查默认服务，其他服务显式传入。内网路由跳过。
+`phase.Restrict(true)` 期间只放行 RouteSettle、RouteQuery、RouteHeartbeat，未标注和 RouteOpen 复用维护错误码。
+维护拒绝所有客户端请求，停服优先返回关服错误。服务进程进入 Started 前不接收客户端请求。
 
 ## 请求全链路
 

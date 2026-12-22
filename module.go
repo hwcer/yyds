@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/hwcer/cosgo"
+	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/times"
 	"github.com/hwcer/cosgo/utils"
 	"github.com/hwcer/cosgo/values"
@@ -27,6 +28,14 @@ func init() {
 		logger.Trace("当前服务器编号：%d", options.Game.Sid)
 		logger.Trace("当前服务器地址：%s", options.Game.Local)
 		logger.Trace("当前服务器时间：%s", times.Format())
+		return nil
+	})
+	//停服保存(2026-12-22 F3):EventTypStopping 在 scc.Cancel 之前广播(见 cosgo stop),
+	//在这里完成全量保存——所有停止路径(裸 kill / stop.sh / update-server / 运维编排)
+	//自动正确。报告与汇总日志在 Flush 内(防御直调路径同样有留痕),失败不阻塞退出;
+	//Cancel 之后 players daemon 的 shutdown 做增量残扫,构成第二趟兜底。
+	cosgo.On(cosgo.EventTypStopping, func() error {
+		players.Flush()
 		return nil
 	})
 }
@@ -107,7 +116,8 @@ func (this *Module) Init() (err error) {
 	//运营开关先按本地配置置位,再向 master 上报 —— 上报可能失败、也可能耗时,
 	//这期间开关必须已经是确定值,否则会有一段"按零值裸奔"的窗口。
 	//master 的权威值随上报回包一起下来,由业务层在 ServerStartHandle 里覆盖
-	players.Maintain(options.Game.Maintain)
+	//(维护开关 2026-12-22 F3 起下沉 cosgo phase,与启动阶段同源)
+	phase.Maintain(options.Game.Maintain)
 	players.Creatable(options.Game.Creatable)
 
 	args := map[string]any{

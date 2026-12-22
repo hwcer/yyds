@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hwcer/cosgo"
+	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/registry"
 	"github.com/hwcer/cosrpc/server"
 	"github.com/hwcer/cosgo/times"
@@ -119,7 +120,7 @@ type maintainArgs struct {
 
 func serverMaintain(ctx context.Context, req *mcp.CallToolRequest, args maintainArgs) (*mcp.CallToolResult, any, error) {
 	if args.Enable != nil {
-		players.Maintain(*args.Enable)
+		phase.Maintain(*args.Enable)
 	}
 	if args.Creatable != nil {
 		players.Creatable(*args.Creatable)
@@ -131,7 +132,7 @@ func serverMaintain(ctx context.Context, req *mcp.CallToolRequest, args maintain
 func serviceState() map[string]any {
 	r := map[string]any{
 		"started":   players.Started(),
-		"maintain":  players.Maintain(),
+		"maintain":  phase.Maintain(),
 		"creatable": players.Creatable(),
 	}
 	if err := players.Serviceable(); err != nil {
