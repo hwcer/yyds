@@ -8,6 +8,7 @@ import (
 
 	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/logger"
+	"github.com/hwcer/yyds/players"
 )
 
 // Master 排行榜管理器
@@ -124,7 +125,9 @@ func (this *master) heartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			this.worker()
+			//按轮登记(F7,players.RunTask):停服准备/停止期不再发起新一轮结算,
+			//已开始的当轮收尾后占用计数归零
+			players.RunTask(ctx, func(context.Context) { this.worker() })
 			t.Reset(v)
 		}
 	}

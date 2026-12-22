@@ -160,9 +160,13 @@ func released(p *player.Player) {
 			panic(e)
 		}
 	}()
-	p.Reset()
-	if err := p.Unload(); err != nil {
+	err := p.Reset()
+	if err == nil {
+		err = p.Unload()
+	}
+	if err != nil {
 		atomic.StoreInt32(&p.Status, status) //还原成进来时的状态,Terminated 不能退化成 Offline 被复活
+		p.Release()
 		logger.Alert("Players.release uid:%v,err:%v", p.Uid(), err)
 		return
 	}
@@ -171,8 +175,8 @@ func released(p *player.Player) {
 
 func worker() {
 	//覆盖已经开始的扫描和投递。Stopping 后不再启动下一轮扫描。
-	occupied.Add(1)
-	defer occupied.Add(-1)
+	Flusher.occupied.Add(1)
+	defer Flusher.occupied.Add(-1)
 	if !phase.Available() {
 		return
 	}
@@ -234,8 +238,11 @@ func worker() {
 		//异步事件同样只收集(Pending 是无锁原子读),并入同一任务包锁内统一执行
 		//(闭包适配 migrateFunc 形态,处理入口 Inbox.Trigger 见 players/inbox)
 		if p.Inbox != nil && p.Inbox.Pending() {
-			b := p.Inbox
-			add(p, func(*player.Player) { b.Trigger() })
+			add(p, func(p *player.Player) {
+				if p.Inbox != nil {
+					p.Inbox.Trigger()
+				}
+			})
 		}
 		return true
 	})
@@ -317,27 +324,25 @@ func daemon(ctx context.Context) {
 
 // shutdown daemon 退出时的兜底(2026-12-22 F3 起两分支):
 //
-//	正常路径  EventTypStopping 已在 scc.Cancel 之前跑完 players.Flush(flushReport != nil)
+//	正常路径  EventTypStopping 已在 scc.Cancel 之前跑完 Flusher.Flush(report != nil)
 //	          ——这里只做增量残扫:等执行池排空后,把 Flush 之后才变可释放的尾巴
 //	          (Loading 转正、执行池遗留)再放一遍,逐玩家 CAS 幂等。
 //	防御路径  事件未触发(未到 Started 即退出等):直接调 Flush 完整保存,
-//	          幂等由 flushMu + flushReport 保证。
+//	          幂等由 Flusher 的 saving CAS + report 原子发布保证。
 func shutdown() {
 	//两条路径都先排空执行池，否则早期退出时最后一轮投递可能无人消费。
 	migrateWait()
 	migrateDrain()
-	flushMu.Lock()
-	report := flushReport
-	flushMu.Unlock()
+	report := Flusher.report.Load()
 	if report == nil {
-		report = Flush()
+		report = Flusher.Flush()
 		if report.Occupied == 0 {
 			return
 		}
 	}
 	//首次超时的请求此时已收到取消信号。等归还后再取快照，避免遗漏排队期间新建的对象。
 	if report.Occupied > 0 {
-		for occupied.Load() > 0 {
+		for Flusher.occupied.Load() > 0 {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}

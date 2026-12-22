@@ -15,18 +15,19 @@ type batchArgs struct {
 	uid    []string
 	args   any
 	handle player.LockerHandle
+	done   []func()
 }
 
 // newBatch 取得这批玩家的操作权限并执行 handle;done 在锁全部归还之后按序执行
 func newBatch(uid []string, args any, handle player.LockerHandle, done ...func()) (any, error) {
 	//整批从准入到归还算一次占用，包含排队。Call 超时只会发生在任务尚未执行时。
-	occupied.Add(1)
-	defer occupied.Add(-1)
+	Flusher.occupied.Add(1)
+	defer Flusher.occupied.Add(-1)
 	if err := Available(); err != nil {
 		return nil, err
 	}
-	msg := &batchArgs{uid: uid, args: args, handle: handle}
-	l := &batch{done: done}
+	msg := &batchArgs{uid: uid, args: args, handle: handle, done: done}
+	l := &batch{}
 	return w.Call(l.call, msg)
 }
 
@@ -70,10 +71,9 @@ func (this *batch) loading(uid string) error {
 		r.Unlock()
 		return err
 	}
-	//Reset 必做:少了这一步会给出一个"非 nil 但 now 是零值"的 Updater——能用、不报错、时间全错
-	r.Reset()
+	// 先登记，Reset 失败时也由 release 统一清理并解锁。
 	this.dict[uid] = r
-	return nil
+	return r.Reset()
 }
 
 // Select 对全部玩家标记待拉取的 key(懒加载玩家读之前必须 Select + Data,见 player.Locker)
@@ -135,5 +135,7 @@ func (this *batch) call(i any) (reply any, err error) {
 			return nil, err
 		}
 	}
+	// 全部玩家准入后才安排业务收尾，失败路径只归还已取得的锁。
+	this.done = args.done
 	return args.handle(this, args.args)
 }

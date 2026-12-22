@@ -64,6 +64,12 @@ Go 在 send 时把值直接交给队首等待者，后到的抢不走；零额�
 三条同时满足：拿到了 dispatch 权（换传输层，或 rpcx 按 uid 路由）、框架跨玩家 API 改成异步、
 并且确实需要玩家自己的事件循环（战斗循环、玩家内定时器）。缺一条就会退化成上面两次的样子。
 
+### 请求准入
+
+`Get`、`Load`、`Login` 和批量锁在玩家锁内检查 `Reset`。失败时返回错误，清理请求并归还锁。
+批量锁中任一玩家未通过，整批跳过业务和收尾回调。跨玩家操作重新锁回自己时也检查 `Reset`，
+失败后调用方应立即返回错误。异步收件箱会保留待处理事件，回收失败的玩家保留原状态，等待下一轮处理。
+
 ### 批量取得多个玩家
 
 `context.Mutex().Lock/Async` 兼容离线操作：回调里**每个玩家都有 Updater**（已 Reset）。
@@ -203,14 +209,30 @@ N 次「等锁 + DB 往返」首尾相接，**扫描周期直接被最慢的那�
 
 ### 优雅关闭
 
-1. 进程进入 `phase.Stopping` 后拒绝新访问。装配层在 `EventTypStopping` 同步执行 `Flush()`，此时 scc 尚未取消。
+1. 进程进入 `phase.Stopping` 后拒绝新访问。装配层在 `EventTypStopping` 同步执行 `Flusher.Flush()`，此时 scc 尚未取消。
 2. 单玩家访问、批量锁（含排队）、daemon 扫描与已投递的迁移任务均在执行前登记。等占用归零后取快照，补断线、离线事件，再按 `MigrateWorker` 并行释放。首次结果保存在 `FlushReport`，重复调用返回同一份只读报告。
 3. `FlushTimeout` 只限制等待在途工作的时间。若还有占用，批量锁的目标可能尚未入队或正在临时让锁，整批延后保存。scc 取消后，daemon 的 `shutdown` 排空迁移队列，等待归还，再对仍在管理器里的玩家补存。未收到事件时由 daemon 直接执行首次保存。补存和实际写库没有强制超时。
-4. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。`Flush.Failed` 保留首次快照，`Failed` 只列残扫后仍未释放的对象及原因，两组明细都含加载中对象。`Locked` 是 `Remaining` 的子集。非 updater 写入方在每次提交前调用 `updater.MarkWrite()`。
+4. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。`Flush.Failed` 保留首次快照，`Failed` 只列残扫后仍未释放的对象及原因，两组明细都含加载中对象。`Locked` 是 `Remaining` 的子集。
 
 后台任务通过 `RunTask(ctx, f)` 同步执行一轮、`GoTask(f)` 异步执行一轮或 `TaskTicker(interval, f)` 定期执行。
 每轮都要先登记再判阶段，已进入的任务直到返回才解除占用。长期循环应按轮登记，不能把等待进程取消的整个循环计入在途。
 没有玩家容器的进程同样等待已登记任务。维护期间内部任务仍可运行。
+
+### 停服准备（F9 Flusher）
+
+停服正确性由信号内建语序保证；`players.Flusher` 是运维在 SIGTERM 之前的**选择性前置**——一次「等在途→全量保存→核对→就绪」的编排对象，与关机解耦（关机只是使用场景）。
+形态为 `players/flusher.go` 的 `type flusher struct` + 全局 `var Flusher = flusher{}`：本包为全量保存新增的全部状态（占用计数、准备门、首次报告、准备轮状态机、`Unresolved` 回调）统一挂这一个实例（init 默认接 `cosmo.Unresolved`，宿主自定义持久层直接覆盖该字段；退出自检行的计数走 `ShutdownCheck`，与本处互不相关）：
+
+```go
+if r, ok := players.Flusher.Prepare(true); ok && r.Ready { /* READY，可发 SIGTERM */ }
+```
+
+- `Flusher.Prepare(maintain bool) (ShutdownReport, bool)` 轮询式幂等：`ok=false` 仍在准备（首次调用已拉起 worker），`ok=true` 已达终态（`Ready` 即 READY、失败看 `Reason`）；`maintain=true` 任何一次调用都拉维护门（进程退出前不解除），`false` 信任网关拦截不动开关
+- `Flusher.Ready() bool` / `Flusher.State()` 便捷查询；状态机 `PrepareIdle→PrepareWorking→PrepareReady|PrepareFailed` 一轮一次
+- 准备门=状态机的工作区间：`state` 离开 `PrepareIdle` 即关（单向），后台任务（`beginTask`）不再开新轮次
+- worker：等在途占用归零（无上界，卡住=排查信号）→ `Flush()` 一次（与信号路径共用保存执行权）→ 采样核对循环：残留由 `Flusher.Settle()` 主动清欠账（维护期间玩家请求被拒、残留没有自然重试方），未释放等 daemon 回收，`Unresolved`（进程累计，宁严勿松）非零直接 FAILED；全零发布 READY
+- RPC 适配层自行轮询（建议 200ms~1s）并在自身 ctx 超时，超时/断线不得停服、重连续轮同一轮
+- READY 后玩家已全部释放，GM/内网查玩家只能查库；READY 前典型等待为数个 daemon 心跳周期
 
 ### 退出自检
 
@@ -229,10 +251,10 @@ cosgo.Start(true, m)
 正常停止时，框架在关服通知和残扫结束后、关闭日志前同步调用一次 `Warn`。宿主输出函数负责自检前缀。该行只报告框架步骤，业务步骤和整服结论由宿主另行核对。
 
 ```text
-shutdown-step timeout system=framework ms=120 sid=11 notify=ok deploy=job7 process=run11 seq=6 failed=0 unknown=1 left=0 locked=0 occupied=0 first_left=2 first_locked=1 first_occupied=1
+shutdown-step timeout system=framework ms=120 sid=11 notify=ok deploy=job7 process=run11 failed=0 unknown=1 left=0 locked=0 occupied=0 first_left=2 first_locked=1 first_occupied=1
 ```
 
-- `ms` 从首次保存开始计时。`seq` 是最终写入序号。`notify` 为 `ok`、`fail` 或未配置中控时的 `skip`。
+- `ms` 从首次保存开始计时。`notify` 为 `ok`、`fail` 或未配置中控时的 `skip`。
 - `failed` 为进程内累计丢弃的确定性写入失败条数，非零报 `fail reason=write-failed`。通知失败、标识非法、采样失败或缺少首次报告报 `fail reason=error`。缺项不可按零处理。
 - `unknown` 为仍待重试的队列数。`left`、`locked`、`occupied` 分别为最终未释放、其中加载中、仍在途的数量。没有上述失败时，这四项任一非零报 `timeout`，全部清零报 `ok`。
 - `first_*` 只用于排查首次保存情况，不计入最终判定。自检行不含玩家标识和原始错误。

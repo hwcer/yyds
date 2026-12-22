@@ -5,16 +5,16 @@ go 1.26.0
 require (
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
-	github.com/hwcer/cosgo v1.8.4-0.20261216070614-2511be9e7bab
-	github.com/hwcer/cosmo v1.4.2-0.20261207104649-0216c5a83ba1
-	github.com/hwcer/cosnet v1.4.5-0.20261215071011-57a3b608ed86
-	github.com/hwcer/cosrpc v1.4.3-0.20261027030819-878f11143586
+	github.com/hwcer/cosgo v1.8.4-0.20261222141604-b86a081c65a0
+	github.com/hwcer/cosmo v1.4.2-0.20261222141604-41b2bb9d56a3
+	github.com/hwcer/cosnet v1.4.5-0.20261222080534-2d27aac46003
+	github.com/hwcer/cosrpc v1.4.3-0.20261222080534-3485208d6e51
 	github.com/hwcer/cosweb v1.4.3-0.20260929012600-447d045d32bc
 	github.com/hwcer/gateway v0.2.3-0.20261215071247-98ad3584ccbd
 	github.com/hwcer/logger v0.2.9-0.20260929015922-b9e86c661538
 	github.com/hwcer/pubsub v0.0.0-20260928130025-91840971fde7
 	github.com/hwcer/pubsub/transport v0.0.0-20260920082343-816f154f6954
-	github.com/hwcer/updater v1.5.1-0.20261113105020-0aae43e2af3a
+	github.com/hwcer/updater v1.5.1-0.20261222141604-16f536f772ec
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 	github.com/smallnest/rpcx v1.9.4
 )

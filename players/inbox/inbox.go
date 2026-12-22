@@ -180,10 +180,19 @@ func (a *Inbox) Trigger() {
 	if !a.Pending() {
 		return
 	}
-	a.u.Reset()
+	defer a.u.Release()
+	if err := a.u.Reset(); err != nil {
+		// 保留事件和待处理标记，下一轮重新尝试。
+		logger.Debug("异步事件重置失败 err:%v", err)
+		return
+	}
 	a.flush()
-	if _, err := a.u.Submit(); err != nil {
+	ops, err := a.u.Submit()
+	if err != nil {
 		logger.Debug("players inbox trigger uid:%v err:%v", a.u.Entity().Id(), err)
+	}
+	for _, op := range ops {
+		op.Release()
 	}
 }
 

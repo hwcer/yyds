@@ -112,19 +112,19 @@ func migratePost(t *migrateTask) bool {
 		return false //没起 daemon(单元测试 / 无玩家容器的服务)
 	}
 	//从扫描交给执行池的任务跨越了 worker 返回点，必须在入队前独立登记。
-	occupied.Add(1)
+	Flusher.occupied.Add(1)
 	select {
 	case migrate <- t:
 		return true
 	default:
-		occupied.Add(-1)
+		Flusher.occupied.Add(-1)
 		return false
 	}
 }
 
 // runQueued 与 migratePost 配对。同步执行的补下线和 releaseAll 不经过队列。
 func (t *migrateTask) runQueued() {
-	defer occupied.Add(-1)
+	defer Flusher.occupied.Add(-1)
 	t.run()
 }
 

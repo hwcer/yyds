@@ -166,6 +166,14 @@ func Login(uid string, test bool, meta map[string]string, handle player.Handle) 
 // 回调里拿到的是 player.Locker:每个玩家都有 Updater,不在内存的以懒加载建(不预拉)——
 // **读玩家数据时要假设玩家不在线**:读前 Select + Data,扫描报错,完整契约见 player.Locker 接口上的说明。
 func Locker(uid []string, args any, handle player.LockerHandle, done ...func()) (any, error) {
+	if err := Available(); err != nil {
+		return nil, err
+	}
+	//排队段计入占用:批量锁经 await 单 worker 队列,从投递到实际执行之间有排队
+	//间隔——prepare/Flush 等占用归零,等的必须是完整区间(F9;batch.call 内还有
+	//一层计数,嵌套 +1/+1 平衡归零,无害)
+	Flusher.occupied.Add(1)
+	defer Flusher.occupied.Add(-1)
 	return newBatch(uid, args, handle, done...)
 }
 

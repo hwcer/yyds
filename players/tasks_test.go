@@ -44,11 +44,11 @@ func TestTasksDuringStop(t *testing.T) {
 	<-caught
 	phase.Set(phase.Stopping)
 	no := func(context.Context) { t.Error("停服后不应发起新任务") }
-	if RunTask(context.Background(), no) || GoTask(no) || occupied.Load() != 1 {
+	if RunTask(context.Background(), no) || GoTask(no) || Flusher.occupied.Load() != 1 {
 		t.Error("停止阶段应拒绝新任务并保留在途轮次")
 	}
 	result := make(chan *FlushReport, 1)
-	go func() { result <- Flush() }()
+	go func() { result <- Flusher.Flush() }()
 	select {
 	case <-result:
 		close(resume)

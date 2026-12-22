@@ -55,8 +55,8 @@ func newManage() {
 // get 只获取在线玩家。公开入口见 Get
 func get(uid string, handle player.Handle) error {
 	//先登记再判阶段。否则通过 Available 后被挂起的调用会被 Flush 漏掉。
-	occupied.Add(1)
-	defer occupied.Add(-1)
+	Flusher.occupied.Add(1)
+	defer Flusher.occupied.Add(-1)
 	if err := Available(); err != nil {
 		return err
 	}
@@ -74,8 +74,10 @@ func get(uid string, handle player.Handle) error {
 	if p.Denied(atomic.LoadInt32(&p.Status)) || p.Updater == nil || !p.Updater.Loaded() {
 		return errors.ErrNotOnline
 	}
-	p.Reset()
 	defer p.Release()
+	if err := p.Reset(); err != nil {
+		return err
+	}
 	return handle(p)
 }
 
@@ -89,8 +91,8 @@ func get(uid string, handle player.Handle) error {
 // lazy 与 Player.Loading / updater.Loading 的同名参数同义。
 func load(uid string, test, lazy bool, handle player.Handle) (err error) {
 	//同 get，覆盖 acquire、Loading 和归还玩家的全过程。
-	occupied.Add(1)
-	defer occupied.Add(-1)
+	Flusher.occupied.Add(1)
+	defer Flusher.occupied.Add(-1)
 	if err = Available(); err != nil {
 		return err
 	}
@@ -102,9 +104,10 @@ func load(uid string, test, lazy bool, handle player.Handle) (err error) {
 	if err = prepare(r, lazy); err != nil {
 		return err
 	}
-	//Reset 必做:少了这一步会给出一个"非 nil 但 now 是零值"的 Updater——能用、不报错、时间全错
-	r.Reset()
 	defer r.Release()
+	if err = r.Reset(); err != nil {
+		return err
+	}
 	return handle(r)
 }
 

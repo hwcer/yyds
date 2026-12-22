@@ -92,7 +92,8 @@ func TestShutdownCheck(t *testing.T) {
 			return "job-2", "p11"
 		},
 		Unresolved: func() int64 {
-			if !phase.Is(phase.Stopped) {
+			// finish 前移:采样发生在 Stopped 推进之前,合法状态是 Stopping(全流程已尽)
+			if phase.Get() < phase.Stopping {
 				t.Error("采样过早")
 			}
 			if mode == "panic" {
@@ -126,16 +127,15 @@ func TestShutdownCheck(t *testing.T) {
 	}
 	if len(lines) != 0 || !players.GoTask(func(ctx context.Context) {
 		<-ctx.Done()
-		updater.MarkWrite()
 	}) {
 		t.Fatal("启动未完成或提前输出")
 	}
 	cosgo.Close()
 	cosgo.Close()
-	want := "shutdown-step ok system=framework ms=0 sid=11 notify=ok deploy=job-2 process=p11 seq=1 failed=0 unknown=0 left=0 locked=0 occupied=0 first_left=0 first_locked=0 first_occupied=1"
+	want := "shutdown-step ok system=framework ms=0 sid=11 notify=ok deploy=job-2 process=p11 failed=0 unknown=0 left=0 locked=0 occupied=0 first_left=0 first_locked=0 first_occupied=1"
 	if mode == "retry" {
 		want = strings.Replace(want, "step ok", "step timeout", 1)
-		want = strings.Replace(want, "seq=1 failed=0 unknown=0", "seq=2 failed=0 unknown=1", 1)
+		want = strings.Replace(want, "failed=0 unknown=0", "failed=0 unknown=1", 1)
 	} else if mode != "ok" {
 		want = strings.Replace(want, "step ok", "step fail", 1)
 	}
@@ -147,7 +147,7 @@ func TestShutdownCheck(t *testing.T) {
 	case "invalid":
 		want = strings.Replace(want, " deploy=job-2 process=p11", "", 1) + " reason=error"
 	case "panic":
-		want, _, _ = strings.Cut(want, " seq=")
+		want, _, _ = strings.Cut(want, " failed=")
 		want += " reason=error"
 	}
 	if len(lines) != 1 || lines[0] != want {

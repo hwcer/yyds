@@ -29,6 +29,10 @@
 
 锁直接内嵌在 `Player` 上，没有中间抽象层；容器与批量锁是 `players/manage.go`、`players/batch.go`。
 
+## 停服一致性
+
+已有保存流程与退出核对见[优雅关闭](players/README.md#优雅关闭)。运维准备接口、后台任务收尾与重复调用的处理见[正常停服方案](SHUTDOWN_PLAN.md)。
+
 ## 快速开始
 
 ```bash

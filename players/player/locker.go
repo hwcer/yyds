@@ -38,14 +38,13 @@ type AsyncHandle func(locker Locker, args any)
 
 type LockerHandle func(locker Locker, args any) (any, error)
 
-// Reset Updater==nil 时是空操作。经 Get / Load / 批量锁交给业务的玩家一定有 Updater(不再有空壳),
-// nil 只剩新对象在 acquire 之后、prepare 之前那一瞬(锁内)与 Unload 之后——判 nil 是防御:
-// Get/跨玩家 Locker/daemon 回收/停服保存都经由 Reset/Release/Unload 碰 Updater,守在这里一处顶五处。
-func (p *Player) Reset() {
+// Reset 在持锁时开始请求，失败时调用方应跳过业务并执行 Release。
+// 尚未初始化或已经卸载的玩家没有 Updater，回收时无需重置。
+func (p *Player) Reset() error {
 	if p.Updater == nil {
-		return
+		return nil
 	}
-	p.Updater.Reset()
+	return p.Updater.Reset()
 }
 
 // Release 同 Reset,Updater==nil 时是空操作
@@ -66,4 +65,3 @@ func (p *Player) Lock() {
 func (p *Player) Unlock() {
 	p.mutex.Unlock()
 }
-

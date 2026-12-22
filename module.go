@@ -38,7 +38,7 @@ func init() {
 	//Cancel 之后 players daemon 的 shutdown 做增量残扫,构成第二趟兜底。
 	cosgo.On(cosgo.EventTypStopping, func() error {
 		flushStarted = time.Now()
-		players.Flush()
+		players.Flusher.Flush()
 		return nil
 	})
 }

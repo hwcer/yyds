@@ -1,6 +1,7 @@
 package inbox
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -46,6 +47,30 @@ func stateOf(u *updater.Updater) *state {
 	return s
 }
 
+func TestTriggerKeepsEventsOnResetFailure(t *testing.T) {
+	u, a := newInbox("pending")
+	u.Release()
+	fail := errors.New("重置失败")
+	u.On(updater.EventTypeReset, func(u *updater.Updater) bool {
+		u.Error = fail
+		return false
+	})
+	calls := 0
+	registerOn(t, testEventA, func(*updater.Updater, ...int64) int64 {
+		calls++
+		return 0
+	})
+	a.Emit(testEventA, []int64{1})
+	a.Trigger()
+	if !a.Pending() || calls != 0 || u.Error != nil {
+		t.Fatal("重置失败应保留待处理事件并清理请求错误")
+	}
+	a.Trigger()
+	if a.Pending() || calls != 1 {
+		t.Fatal("下一轮应只派发一次")
+	}
+}
+
 // TestEmitNoListener 无监听的事件零开销：不缓存不置标记。
 func TestEmitNoListener(t *testing.T) {
 	u, a := newInbox("t1")
@@ -62,7 +87,7 @@ func TestEmitUnconditionalCache(t *testing.T) {
 	})
 	u, a := newInbox("t2")
 	a.Emit(testEventA, []int64{1})
-	a.flush() //执行并设门闸 5000,列表清空
+	a.flush()                      //执行并设门闸 5000,列表清空
 	a.Emit(testEventA, []int64{2}) //闸内新事件
 	if !a.Pending() {
 		t.Fatal("门闸归属监听,Emit 不做门闸判断——闸内事件应照常置标记")

@@ -6,23 +6,26 @@ import (
 	"time"
 
 	"github.com/hwcer/cosgo/phase"
-	"github.com/hwcer/updater"
+	"github.com/hwcer/cosmo"
 	"github.com/hwcer/yyds/errors"
 	"github.com/hwcer/yyds/players/player"
 )
 
 // 本文件钉 F3 的停服语义:服务窗口跟随 phase、占用计数配对、Flush 幂等与报告。
 
-// flushReset 还原 Flush 相关的包级状态(flushReport 是一次性的进程级事实,
-// 不清掉会让后续用例拿到旧报告)。
+// flushReset 还原 Flusher 的状态(首次报告是一次性的进程级事实,不清掉会让后续
+// 用例拿到旧报告;准备门单向、准备轮一轮一次,不在用例间复位会把后续任务用例
+// 的门全关掉)。
 func flushReset(t *testing.T) {
 	reset(t)
 	manage = player.NewManage()
 	t.Cleanup(func() {
-		flushMu.Lock()
-		flushReport = nil
-		flushMu.Unlock()
-		occupied.Store(0)
+		Flusher.report.Store(nil)
+		Flusher.saving.Store(false)
+		Flusher.occupied.Store(0)
+		Flusher.state.Store(PrepareIdle)
+		Flusher.result.Store(nil)
+		Flusher.Unresolved = cosmo.Unresolved //回 init 默认
 	})
 }
 
@@ -69,7 +72,7 @@ func TestOccupancyBracket(t *testing.T) {
 	uid := testUid(80)
 	var inside int64
 	if _, err := newBatch([]string{uid}, nil, func(l player.Locker, _ any) (any, error) {
-		inside = occupied.Load()
+		inside = Flusher.occupied.Load()
 		return nil, nil
 	}); err != nil {
 		t.Fatalf("批量锁:%v", err)
@@ -77,7 +80,7 @@ func TestOccupancyBracket(t *testing.T) {
 	if inside != 1 {
 		t.Fatalf("批量锁执行期间占用应为 1,实得 %d", inside)
 	}
-	if n := occupied.Load(); n != 0 {
+	if n := Flusher.occupied.Load(); n != 0 {
 		t.Fatalf("归还完毕占用应归零,实得 %d", n)
 	}
 
@@ -86,7 +89,7 @@ func TestOccupancyBracket(t *testing.T) {
 	if err := Get(uid, func(*player.Player) error { return nil }); err != errors.ErrNotOnline {
 		t.Fatalf("不在线应回 ErrNotOnline,实得 %v", err)
 	}
-	if n := occupied.Load(); n != 0 {
+	if n := Flusher.occupied.Load(); n != 0 {
 		t.Fatalf("拒绝路径返回后占用应归零,实得 %d", n)
 	}
 }
@@ -96,12 +99,33 @@ func TestFlushNoContainer(t *testing.T) {
 	flushReset(t)
 	manage = nil
 
-	r := Flush()
+	r := Flusher.Flush()
 	if r.Total != 0 || r.Released != 0 || len(r.Failed) != 0 || r.Occupied != 0 {
 		t.Fatalf("无容器应为空报告,实得 %+v", r)
 	}
-	if again := Flush(); again != r {
+	if again := Flusher.Flush(); again != r {
 		t.Fatal("Flush 幂等:重复调用应返回同一份报告")
+	}
+}
+
+// TestFlushLoserWaitsForReport 执行权被占(等价于 Prepare worker 先起步、信号
+// 后到):后到者不重入保存,等胜者发布后拿到同一份报告。
+func TestFlushLoserWaitsForReport(t *testing.T) {
+	flushReset(t)
+	if !Flusher.saving.CompareAndSwap(false, true) {
+		t.Fatal("测试前置:夺取执行权失败")
+	}
+	won := &FlushReport{Total: 7}
+	done := make(chan *FlushReport, 1)
+	go func() { done <- Flusher.Flush() }()
+	select {
+	case r := <-done:
+		t.Fatalf("执行权被占时不应返回:%+v", r)
+	case <-time.After(30 * time.Millisecond):
+	}
+	Flusher.report.Store(won)
+	if r := <-done; r != won {
+		t.Fatalf("后到者应拿到胜者发布的同一份报告:%+v", r)
 	}
 }
 
@@ -119,7 +143,7 @@ func TestFlushReleasesAll(t *testing.T) {
 	}
 
 	phase.Set(phase.Stopping)
-	r := Flush()
+	r := Flusher.Flush()
 	if r.Total != len(uids) {
 		t.Fatalf("Total=%d, want %d", r.Total, len(uids))
 	}
@@ -134,7 +158,7 @@ func TestFlushReleasesAll(t *testing.T) {
 			t.Fatalf("uid=%s 释放后应已移出 manage", uid)
 		}
 	}
-	if again := Flush(); again != r {
+	if again := Flusher.Flush(); again != r {
 		t.Fatal("Flush 幂等:重复调用应返回同一份报告")
 	}
 
@@ -142,7 +166,7 @@ func TestFlushReleasesAll(t *testing.T) {
 	tail := player.New(testUid(83), false)
 	manage.Store(tail.Key(), tail)
 	shutdown()
-	if _, ok := manage.Load(tail.Key()); ok || Flush() != r {
+	if _, ok := manage.Load(tail.Key()); ok || Flusher.Flush() != r {
 		t.Fatal("增量残扫应释放剩余对象并保留首次报告")
 	}
 }
@@ -158,8 +182,8 @@ func TestShutdownWithoutEvent(t *testing.T) {
 	migratePost(&migrateTask{p: p, handles: []migrateFunc{func(*player.Player) { ran = true }}})
 	phase.Set(phase.Stopping)
 	shutdown()
-	if !ran || flushReport == nil || flushReport.Released != 1 || occupied.Load() != 0 {
-		t.Fatalf("未收到停止事件也应先排空再保存，报告 %+v", flushReport)
+	if !ran || Flusher.report.Load() == nil || Flusher.report.Load().Released != 1 || Flusher.occupied.Load() != 0 {
+		t.Fatalf("未收到停止事件也应先排空再保存，报告 %+v", Flusher.report.Load())
 	}
 }
 
@@ -174,13 +198,13 @@ func TestStopRejectsNewAccess(t *testing.T) {
 			t.Fatalf("停止后应拒绝访问，实得 %v", err)
 		}
 	}
-	if _, err := Locker([]string{uid}, nil, nil); err != errors.ErrServerClosed || occupied.Load() != 0 {
-		t.Fatalf("批量锁拒绝后占用应为零，实得 %v, %d", err, occupied.Load())
+	if _, err := Locker([]string{uid}, nil, nil); err != errors.ErrServerClosed || Flusher.occupied.Load() != 0 {
+		t.Fatalf("批量锁拒绝后占用应为零，实得 %v, %d", err, Flusher.occupied.Load())
 	}
 	old := playersMemory.Swap(123)
 	defer playersMemory.Store(old)
 	worker()
-	if playersMemory.Load() != 123 || occupied.Load() != 0 {
+	if playersMemory.Load() != 123 || Flusher.occupied.Load() != 0 {
 		t.Fatal("停止后不应扫描玩家")
 	}
 }
@@ -208,7 +232,7 @@ func TestFlushTimeoutBeforeCancel(t *testing.T) {
 	}
 	phase.Set(phase.Stopping)
 	result := make(chan *FlushReport, 1)
-	go func() { result <- Flush() }()
+	go func() { result <- Flusher.Flush() }()
 	var r *FlushReport
 	select {
 	case r = <-result:
@@ -227,18 +251,17 @@ func TestFlushTimeoutBeforeCancel(t *testing.T) {
 		t.Fatalf("超时报告错误 %+v", r)
 	}
 	shutdown()
-	if _, ok := manage.Load(uid); ok || occupied.Load() != 0 {
+	if _, ok := manage.Load(uid); ok || Flusher.occupied.Load() != 0 {
 		t.Fatal("残扫必须补存超时期间的玩家")
 	}
-	if _, ok := CheckShutdown(0); ok {
-		t.Fatal("Stopping 阶段不能提前宣告核对完成")
+	// Stopping 段允许只读采样(F9:准备核对循环的数据源);首次报告缺失才是"不可核对"
+	if _, ok := CheckShutdown(0); !ok {
+		t.Fatal("已有首次报告时 Stopping 阶段应可采样核对结果")
 	}
 	phase.Set(phase.Stopped)
-	updater.MarkWrite()
 	final, ok := CheckShutdown(2)
 	if !ok || final.Flush != r || final.Flush.Remaining != 1 || final.Remaining != 0 ||
-		final.Occupied != 0 || final.Unresolved != 2 || final.ResidualQueues != 0 ||
-		final.WriteSequence != updater.WriteSequence() {
+		final.Occupied != 0 || final.Unresolved != 2 || final.ResidualQueues != 0 {
 		t.Fatalf("残扫后核对结果错误 %+v", final)
 	}
 }
@@ -253,7 +276,7 @@ func TestCheckShutdownStillLocked(t *testing.T) {
 	p := player.New(testUid(89), false)
 	p.Status = player.StatusLocked
 	manage.Store(p.Key(), p)
-	first := Flush()
+	first := Flusher.Flush()
 	// 在第一次快照之外又出现的对象也必须计入最终核对。
 	tail := player.New(testUid(90), false)
 	tail.Status = player.StatusLocked
@@ -295,7 +318,7 @@ func TestQueuedBatchIsOccupied(t *testing.T) {
 	}
 	go call(testUid(88), func(player.Locker, any) (any, error) { return nil, nil })
 	timeout := time.After(2 * time.Second)
-	for occupied.Load() != 2 {
+	for Flusher.occupied.Load() != 2 {
 		select {
 		case <-timeout:
 			close(resume)
@@ -311,7 +334,7 @@ func TestQueuedBatchIsOccupied(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if occupied.Load() != 0 {
+	if Flusher.occupied.Load() != 0 {
 		t.Fatal("批量锁归还后计数未归零")
 	}
 }

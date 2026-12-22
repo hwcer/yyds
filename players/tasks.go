@@ -9,10 +9,12 @@ import (
 )
 
 // beginTask 在判断阶段前登记，保证已通过的任务不会落在 Flush 快照之后。
+// 准备门(F9):Flusher.state 离开 Idle 即关门(Prepare 发起),后台任务不再
+// 开新轮次——已在途的当轮照常完成。
 func beginTask() bool {
-	occupied.Add(1)
-	if !phase.Available() {
-		occupied.Add(-1)
+	Flusher.occupied.Add(1)
+	if Flusher.state.Load() != PrepareIdle || !phase.Available() {
+		Flusher.occupied.Add(-1)
 		return false
 	}
 	return true
@@ -23,7 +25,7 @@ func RunTask(ctx context.Context, f func(context.Context)) bool {
 	if !beginTask() {
 		return false
 	}
-	defer occupied.Add(-1)
+	defer Flusher.occupied.Add(-1)
 	scc.Try(ctx, f)
 	return true
 }
@@ -34,7 +36,7 @@ func GoTask(f func(context.Context)) bool {
 		return false
 	}
 	scc.SGO(func(ctx context.Context) {
-		defer occupied.Add(-1)
+		defer Flusher.occupied.Add(-1)
 		f(ctx)
 	})
 	return true
@@ -46,7 +48,7 @@ func TaskTicker(interval time.Duration, f func(context.Context)) context.CancelF
 		if !beginTask() {
 			return
 		}
-		defer occupied.Add(-1)
+		defer Flusher.occupied.Add(-1)
 		f(ctx)
 	})
 }

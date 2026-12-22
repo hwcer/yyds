@@ -1,7 +1,6 @@
 package players
 
 import (
-	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/updater"
 	"github.com/hwcer/yyds/players/player"
 )
@@ -16,24 +15,27 @@ type ShutdownReport struct {
 	Occupied       int64
 	Unresolved     int64
 	ResidualQueues int64
-	WriteSequence  uint64
+	//Ready/Reason 由停服准备流程(F9)填写:Ready=true 对应运维 READY;false+Reason
+	//为 FAILED(需人工处理)。退出核对(EventTypStopped)构造的报告不含这两项
+	//(零值),结论由自检行判定
+	Ready  bool
+	Reason string
 }
 
-// CheckShutdown 在 EventTypStopped 读取最终值。调用方传入持久层的未解决计数，
-// 并与自身的进程标识、关服通知结果合并。未完成停止时不产生可用于放行的报告。
+// CheckShutdown 只读采样核对结果:Flush 首次报告 + 残扫后的管理器现状 + 残留队列。
+// 调用方传入持久层的未解决计数，并与自身的进程标识、关服通知结果合并。
+//
+// 2026-12-22 F9:停服准备的核对循环与退出自检共用本采集——首次保存未做
+//(Flusher.report 为 nil)时才不可读;不再绑 phase(准备期在 Started、退出期在
+// Stopping/Stopped 都合法)。
 func CheckShutdown(unresolved int64) (ShutdownReport, bool) {
-	if !phase.Is(phase.Stopped) {
-		return ShutdownReport{}, false
-	}
-	flushMu.Lock()
-	first := flushReport
-	flushMu.Unlock()
+	first := Flusher.report.Load()
 	if first == nil {
 		return ShutdownReport{}, false
 	}
 	r := ShutdownReport{
-		Flush: first, Occupied: occupied.Load(), Unresolved: unresolved,
-		ResidualQueues: updater.ResidualQueues(), WriteSequence: updater.WriteSequence(),
+		Flush: first, Occupied: Flusher.occupied.Load(), Unresolved: unresolved,
+		ResidualQueues: updater.ResidualQueues(),
 	}
 	if manage != nil {
 		var final FlushReport

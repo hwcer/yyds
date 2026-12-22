@@ -3,7 +3,6 @@ package yyds
 import (
 	"time"
 
-	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/yyds/options"
 	"github.com/hwcer/yyds/players"
 )
@@ -17,8 +16,10 @@ type ShutdownCheck struct {
 }
 
 func (this *Module) checkShutdown() error {
-	// 启动中断也可能触发 Stopped，此时没有正常停服的保存结果。
-	if !phase.Is(phase.Stopped) || flushStarted.IsZero() {
+	// 启动中断也会触发 EventTypStopped(Start 的 defer finish),此时没有正常停服的
+	// 保存结果——flushStarted 为零即是判据(2026-12-22 F9:finish 前移到 Stopped
+	// 推进之前,不再依赖 phase==Stopped 作完成判据)。
+	if flushStarted.IsZero() {
 		return nil
 	}
 	c := this.ShutdownCheck
@@ -42,7 +43,7 @@ func (this *Module) checkShutdown() error {
 	if !ok {
 		return nil
 	}
-	fields = append(fields, "seq", r.WriteSequence,
+	fields = append(fields,
 		"failed", r.Unresolved, "unknown", r.ResidualQueues,
 		"left", r.Remaining, "locked", r.Locked, "occupied", r.Occupied,
 		"first_left", r.Flush.Remaining, "first_locked", r.Flush.Locked, "first_occupied", r.Flush.Occupied)

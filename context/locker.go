@@ -3,7 +3,6 @@ package context
 import (
 	"context"
 
-	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/logger"
 	"github.com/hwcer/yyds/errors"
 	"github.com/hwcer/yyds/players"
@@ -33,6 +32,12 @@ import (
 // c.Player,由最外层的 players.Get 统一释放。
 func (this *Context) GetPlayer(uid string, handle player.Handle) (err error) {
 	if this.Player != nil && this.Player.Uid() == uid {
+		if this.Player.Updater == nil {
+			return errors.ErrNotOnline
+		}
+		if this.Player.Error != nil {
+			return this.Player.Error
+		}
 		return handle(this.Player)
 	}
 	//解除自身锁
@@ -47,9 +52,7 @@ func (this *Context) GetPlayer(uid string, handle player.Handle) (err error) {
 		p.Unlock()
 		this.Player = nil
 		defer func() {
-			p.Lock()
-			p.Reset()
-			this.Player = p
+			err = withResetError(err, this.lockBack(p))
 		}()
 	}
 
@@ -57,6 +60,26 @@ func (this *Context) GetPlayer(uid string, handle player.Handle) (err error) {
 		err = players.Load(uid, false, handle)
 	}
 	return
+}
+
+// 重新持锁后即使 Reset 失败也要恢复指针，由外层请求统一 Release 和解锁。
+func (this *Context) lockBack(p *player.Player) error {
+	p.Lock()
+	this.Player = p
+	if p.Updater == nil {
+		return errors.ErrNotOnline
+	}
+	return p.Reset()
+}
+
+func withResetError(err, resetErr error) error {
+	if resetErr == nil {
+		return err
+	}
+	if err == nil {
+		return resetErr
+	}
+	return errors.Join(err, resetErr)
 }
 
 // Mutex 玩家互斥锁，需要同时获得多个用户锁时使用
@@ -78,7 +101,7 @@ type Mutex struct {
 //	uids    要取得的玩家;取锁阶段整批成败,任何一个取不到整个回调都不会执行
 //	args    原样传给 handle
 //	handle  取得权限后的回调,拿到的是 player.Locker(懒加载契约见上面 Mutex 的说明)
-//	next    回调结束、锁全部归还之后要执行的收尾,追加在"锁回自己"之后
+//	next    回调结束、归还批量锁并成功锁回自己后执行。准入失败时跳过。
 //
 // 🔴 `this.ctx.Player != nil` 就等于「我此刻持有它」,不需要另立标记。
 //
@@ -91,10 +114,10 @@ type Mutex struct {
 // 周期,**中途会真的提交一次数据库**,并重新 Emit EventTypeRelease / EventTypeReset。
 // 它不是一次轻量的"顺便锁一下别人"。
 func (this *Mutex) Lock(uids []string, args any, handle player.LockerHandle, next ...func()) (any, error) {
-	var done []func()
-	var self *player.Player
-	if p := this.ctx.Player; p != nil {
-		self = p
+	done := next
+	self := this.ctx.Player
+	var resetErr error
+	if p := self; p != nil {
 		//🔴 让出自己那把锁之前**必须先 Submit**(契约见 player.Pending 的注释):
 		//让出期间别人可能取得同一个玩家,而他结束时的 Release() 会把你本次请求攒着的 dirty
 		//逐个归还 sync.Pool 并置 nil —— 改动当场丢失,op 还可能被后续请求取走复用导致串数据。
@@ -116,23 +139,26 @@ func (this *Mutex) Lock(uids []string, args any, handle player.LockerHandle, nex
 		//少了 Reset,Release 清掉的 status/Error 不会复位,后续 Submit 的收敛循环可能整个跳过。
 		p.Release()
 		p.Unlock()
-		done = append(done, func() {
-			p.Lock()
-			p.Reset()
-			this.ctx.Player = p
-		})
+		done = []func(){func() {
+			resetErr = this.ctx.lockBack(p)
+			if resetErr == nil {
+				for _, f := range next {
+					f()
+				}
+			}
+		}}
 	}
-	done = append(done, next...)
 	reply, err := players.Locker(uids, args, handle, done...)
 	//🔴 取锁整批失败时 done 不会执行,自己的锁还悬在让出状态:
 	//	available() 在 newBatch 之前就拒绝、或 await 排队超时(超时 ⇔ 任务从未开跑,
 	//	worker 那边会因 CAS 失败跳过它)—— 这两条路径 batch.call 根本不运行。
 	//	不补的话,外层 players.Get 的 defer p.Unlock() 会解锁一把未锁的 mutex 当场 panic。
 	//	ctx.Player != nil 说明 done 已执行过(失败也可能发生在 handle 内,那时 release 照跑),不能重复恢复
-	if err != nil && self != nil && this.ctx.Player == nil {
-		self.Lock()
-		self.Reset()
-		this.ctx.Player = self
+	if self != nil && this.ctx.Player == nil {
+		resetErr = this.ctx.lockBack(self)
+	}
+	if resetErr != nil {
+		return nil, withResetError(err, resetErr)
 	}
 	return reply, err
 }
@@ -153,9 +179,13 @@ func (this *Mutex) Async(uids []string, args any, handle player.AsyncHandle, don
 		handle(locker, args)
 		return nil, nil
 	}
-	scc.SGO(func(ctx context.Context) {
+	//派发前登记(players.GoTask):覆盖投递到批量锁实际执行之间的排队段——
+	//停服准备等占用归零,等的就是这个完整区间(F7)
+	if !players.GoTask(func(ctx context.Context) {
 		if _, err := players.Locker(uids, args, lh, done...); err != nil {
 			logger.Alert("Mutex.Async 取锁失败,任务未执行:uids=%v,err=%v", uids, err)
 		}
-	})
+	}) {
+		logger.Alert("Mutex.Async 未获准执行(停服准备/停止期),任务未执行:uids=%v", uids)
+	}
 }
