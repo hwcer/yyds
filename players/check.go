@@ -1,8 +1,6 @@
 package players
 
 import (
-	"sync/atomic"
-
 	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/updater"
 	"github.com/hwcer/yyds/players/player"
@@ -12,6 +10,7 @@ import (
 // 来自残扫后的管理器。两次统计不能相加，同一个玩家可能先失败后成功。
 type ShutdownReport struct {
 	Flush          *FlushReport
+	Failed         []FlushFailed // 残扫后仍未释放的明细，含加载中对象。只供内部排查。
 	Remaining      int
 	Locked         int
 	Occupied       int64
@@ -37,13 +36,14 @@ func CheckShutdown(unresolved int64) (ShutdownReport, bool) {
 		ResidualQueues: updater.ResidualQueues(), WriteSequence: updater.WriteSequence(),
 	}
 	if manage != nil {
+		var final FlushReport
 		manage.Range(func(_ string, p *player.Player) bool {
-			r.Remaining++
-			if atomic.LoadInt32(&p.Status) == player.StatusLocked {
-				r.Locked++
-			}
+			final.record(p, "残扫后未释放")
 			return true
 		})
+		r.Failed = final.Failed
+		r.Remaining = len(final.Failed)
+		r.Locked = final.Locked
 	}
 	return r, true
 }

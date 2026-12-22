@@ -243,6 +243,37 @@ func TestFlushTimeoutBeforeCancel(t *testing.T) {
 	}
 }
 
+func TestCheckShutdownStillLocked(t *testing.T) {
+	flushReset(t)
+	phase.Set(phase.Stopped)
+	if _, ok := CheckShutdown(0); ok {
+		t.Fatal("缺少首次报告时不能核对")
+	}
+	phase.Set(phase.Stopping)
+	p := player.New(testUid(89), false)
+	p.Status = player.StatusLocked
+	manage.Store(p.Key(), p)
+	first := Flush()
+	// 在第一次快照之外又出现的对象也必须计入最终核对。
+	tail := player.New(testUid(90), false)
+	tail.Status = player.StatusLocked
+	manage.Store(tail.Key(), tail)
+	shutdown()
+	phase.Set(phase.Stopped)
+	r, ok := CheckShutdown(0)
+	if !ok || first.Locked != 1 || len(first.Failed) != 1 || first.Failed[0].Uid != p.Uid() ||
+		r.Remaining != 2 || r.Locked != 2 || len(r.Failed) != 2 {
+		t.Fatalf("首次保存 %+v，残扫后 %+v", first, r)
+	}
+	want := map[string]bool{p.Uid(): true, tail.Uid(): true}
+	for _, f := range r.Failed {
+		if !want[f.Uid] || !strings.Contains(f.Reason, "Locked") {
+			t.Fatalf("未释放明细错误 %+v", f)
+		}
+		delete(want, f.Uid)
+	}
+}
+
 func TestQueuedBatchIsOccupied(t *testing.T) {
 	flushReset(t)
 	phase.Set(phase.Started)

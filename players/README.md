@@ -206,11 +206,36 @@ N 次「等锁 + DB 往返」首尾相接，**扫描周期直接被最慢的那�
 1. 进程进入 `phase.Stopping` 后拒绝新访问。装配层在 `EventTypStopping` 同步执行 `Flush()`，此时 scc 尚未取消。
 2. 单玩家访问、批量锁（含排队）、daemon 扫描与已投递的迁移任务均在执行前登记。等占用归零后取快照，补断线、离线事件，再按 `MigrateWorker` 并行释放。首次结果保存在 `FlushReport`，重复调用返回同一份只读报告。
 3. `FlushTimeout` 只限制等待在途工作的时间。若还有占用，批量锁的目标可能尚未入队或正在临时让锁，整批延后保存。scc 取消后，daemon 的 `shutdown` 排空迁移队列，等待归还，再对仍在管理器里的玩家补存。未收到事件时由 daemon 直接执行首次保存。补存和实际写库没有强制超时。
-4. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。首次超时明细与最终剩余量分开看，`Locked` 是 `Remaining` 的子集。调用方结合进程标识、部署编号、通知结果输出统一自检行。非 updater 写入方在每次提交前调用 `updater.MarkWrite()`。
+4. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。`Flush.Failed` 保留首次快照，`Failed` 只列残扫后仍未释放的对象及原因，两组明细都含加载中对象。`Locked` 是 `Remaining` 的子集。非 updater 写入方在每次提交前调用 `updater.MarkWrite()`。
 
 后台任务通过 `RunTask(ctx, f)` 同步执行一轮、`GoTask(f)` 异步执行一轮或 `TaskTicker(interval, f)` 定期执行。
 每轮都要先登记再判阶段，已进入的任务直到返回才解除占用。长期循环应按轮登记，不能把等待进程取消的整个循环计入在途。
 没有玩家容器的进程同样等待已登记任务。维护期间内部任务仍可运行。
+
+### 退出自检
+
+宿主在启动前可选配一次自检。未配置时保留原有日志。启用时三个回调都必填，`Identity` 在退出时读取本次部署编号和进程启动标识，必须与停机前核对使用的值一致。标识只用非空可打印 ASCII，不能有空格或等号。非部署停服可约定用 `-` 表示无部署编号。回调只读本地数据，不依赖已停止的协程或网络。
+
+```go
+m := yyds.New()
+m.ShutdownCheck = &yyds.ShutdownCheck{
+    Unresolved: cosmo.Unresolved,
+    Identity:   currentShutdownIdentity,
+    Warn:       selfcheck.Warn,
+}
+cosgo.Start(true, m)
+```
+
+正常停止时，框架在关服通知和残扫结束后、关闭日志前同步调用一次 `Warn`。宿主输出函数负责自检前缀。该行只报告框架步骤，业务步骤和整服结论由宿主另行核对。
+
+```text
+shutdown-step timeout system=framework ms=120 sid=11 notify=ok deploy=job7 process=run11 seq=6 failed=0 unknown=1 left=0 locked=0 occupied=0 first_left=2 first_locked=1 first_occupied=1
+```
+
+- `ms` 从首次保存开始计时。`seq` 是最终写入序号。`notify` 为 `ok`、`fail` 或未配置中控时的 `skip`。
+- `failed` 为进程内累计丢弃的确定性写入失败条数，非零报 `fail reason=write-failed`。通知失败、标识非法、采样失败或缺少首次报告报 `fail reason=error`。缺项不可按零处理。
+- `unknown` 为仍待重试的队列数。`left`、`locked`、`occupied` 分别为最终未释放、其中加载中、仍在途的数量。没有上述失败时，这四项任一非零报 `timeout`，全部清零报 `ok`。
+- `first_*` 只用于排查首次保存情况，不计入最终判定。自检行不含玩家标识和原始错误。
 
 ## 配置参数
 

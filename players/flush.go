@@ -107,7 +107,6 @@ func (r *FlushReport) record(p *player.Player, reason string) {
 	status := atomic.LoadInt32(&p.Status)
 	if status == player.StatusLocked {
 		r.Locked++
-		return
 	}
 	r.Failed = append(r.Failed, FlushFailed{Uid: p.Uid(), Reason: reason + " status=" + player.StatusName(status)})
 }

@@ -1,10 +1,10 @@
 package yyds
 
 import (
-	"github.com/hwcer/gateway/gwcfg"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hwcer/cosgo"
 	"github.com/hwcer/cosgo/phase"
@@ -14,6 +14,7 @@ import (
 	"github.com/hwcer/cosrpc"
 	"github.com/hwcer/cosrpc/selector"
 	"github.com/hwcer/cosrpc/server"
+	"github.com/hwcer/gateway/gwcfg"
 	"github.com/hwcer/logger"
 	"github.com/hwcer/yyds/errors"
 	"github.com/hwcer/yyds/options"
@@ -21,6 +22,7 @@ import (
 )
 
 var mod *Module
+var flushStarted time.Time
 
 func init() {
 	mod = &Module{}
@@ -35,6 +37,7 @@ func init() {
 	//自动正确。报告与汇总日志在 Flush 内(防御直调路径同样有留痕),失败不阻塞退出;
 	//Cancel 之后 players daemon 的 shutdown 做增量残扫,构成第二趟兜底。
 	cosgo.On(cosgo.EventTypStopping, func() error {
+		flushStarted = time.Now()
 		players.Flush()
 		return nil
 	})
@@ -65,12 +68,20 @@ type ServerStartHandle func(*values.Message) error
 
 type Module struct {
 	ServerStartHandle ServerStartHandle
+	ShutdownCheck     *ShutdownCheck // 可选，启动前配置
+	notify            string
 }
 
 func (this *Module) Id() string {
 	return "yyds"
 }
 func (this *Module) Init() (err error) {
+	if c := this.ShutdownCheck; c != nil {
+		if c.Warn == nil || c.Unresolved == nil || c.Identity == nil {
+			return errors.New("退出自检缺少输出、未解决计数或进程标识回调")
+		}
+		cosgo.On(cosgo.EventTypStopped, this.checkShutdown)
+	}
 	if err = options.Initialize(); err != nil {
 		return err
 	}
@@ -158,8 +169,15 @@ func (this *Module) Close() (err error) {
 	args := map[string]any{
 		"sid": options.Game.Sid,
 	}
-	if err = options.Master.Post(options.MasterApiTypeGameServerClose, args, nil); err != nil && !errors.Is(err, errors.ErrMasterEmpty) {
-		logger.Alert("配置项[master]为空,部分功能无法使用:%v", err)
+	this.notify = "fail"
+	err = options.Master.Post(options.MasterApiTypeGameServerClose, args, nil)
+	switch {
+	case err == nil:
+		this.notify = "ok"
+	case errors.Is(err, errors.ErrMasterEmpty):
+		this.notify = "skip"
+	default:
+		logger.Alert("关服通知失败:%v", err)
 	}
 	return nil
 }
