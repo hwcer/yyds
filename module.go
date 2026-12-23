@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/hwcer/cosgo"
-	"github.com/hwcer/cosgo/phase"
 	"github.com/hwcer/cosgo/times"
 	"github.com/hwcer/cosgo/utils"
 	"github.com/hwcer/cosgo/values"
@@ -126,9 +125,9 @@ func (this *Module) Init() (err error) {
 
 	//运营开关先按本地配置置位,再向 master 上报 —— 上报可能失败、也可能耗时,
 	//这期间开关必须已经是确定值,否则会有一段"按零值裸奔"的窗口。
-	//master 的权威值随上报回包一起下来,由业务层在 ServerStartHandle 里覆盖
-	//(维护开关 2026-12-22 F3 起下沉 cosgo phase,与启动阶段同源)
-	phase.Maintain(options.Game.Maintain)
+	//master 的权威值随上报回包一起下来,由业务层在 ServerStartHandle 里覆盖。
+	//维护开关不经此处:cosgo config load 已按顶层 maintain 置好 phase
+	//(2026-12-23 起收 cosgo 统一管理,全进程共用一份配置)
 	players.Creatable(options.Game.Creatable)
 
 	args := map[string]any{

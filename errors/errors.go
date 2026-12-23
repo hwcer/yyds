@@ -2,6 +2,7 @@ package errors
 
 import (
 	"github.com/hwcer/cosgo/values"
+	"github.com/hwcer/gateway/gwcfg"
 )
 
 // updater 的业务错误已哨兵化(框架级 500 系,业务级 501~506;ErrCode* 换码变量已移除)。
@@ -23,7 +24,7 @@ var (
 	ErrNeedGameMaster   = values.Errorf(13, "GM permission is required") //需要GM权限
 	ErrNotOnline        = values.Errorf(14, "user not online")           //不在线
 	ErrServerClosed     = values.Errorf(15, "server closed")
-	ErrServerMaintain   = values.Errorf(16, "server maintain") //服务器维护中,由业务层置位
+	ErrServerMaintain   = values.Errorf(gwcfg.ServerMaintainCode, "server maintain") //服务器维护中,由业务层置位;码值唯一出处 gwcfg(网关转发口直答同码,客户端表现一致)
 
 	//本进程没有玩家容器(players.Standalone),却走到了要玩家数据的路径。
 	//多半是把 Player 级的路由注册进了这类服务 —— 见 players.Standalone

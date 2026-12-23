@@ -146,8 +146,8 @@ github.com/hashicorp/mdns v1.0.1/go.mod h1:4gW7WsVCke5TE7EPeYliwHlRUyBtfCwuFwuMg
 github.com/hashicorp/memberlist v0.2.2/go.mod h1:MS2lj3INKhZjWNqd3N0m3J+Jxf3DAOnAH9VT3Sh9MUE=
 github.com/hashicorp/serf v0.9.5/go.mod h1:UWDWwZeL5cuWDJdl0C6wrvrUwEqtQ4ZKBKKENpqIUyk=
 github.com/hpcloud/tail v1.0.0/go.mod h1:ab1qPbhIpdTxEkNHXyeSf5vhxWSCs/tWer42PpOxQnU=
-github.com/hwcer/cosgo v1.8.4-0.20261222141604-b86a081c65a0 h1:twH0mc72s/7Mt4aKdLwaV0tCo1G/MpA7AhqBwR3IVfU=
-github.com/hwcer/cosgo v1.8.4-0.20261222141604-b86a081c65a0/go.mod h1:HJR0PvlabrMd6L62FZVQMIhbMVUnxCe2OFFI9tQ7MLE=
+github.com/hwcer/cosgo v1.8.4-0.20261223040453-813683e1a511 h1:wGWU2ieDItxWXA/FOHyaTVE0X3UVDzJfcFMETd1xsRY=
+github.com/hwcer/cosgo v1.8.4-0.20261223040453-813683e1a511/go.mod h1:HJR0PvlabrMd6L62FZVQMIhbMVUnxCe2OFFI9tQ7MLE=
 github.com/hwcer/cosmo v1.4.2-0.20261222141604-41b2bb9d56a3 h1:buNxCGNpf+VYNvecyX2VfIv5VTazjTUMhitAfnZJPvU=
 github.com/hwcer/cosmo v1.4.2-0.20261222141604-41b2bb9d56a3/go.mod h1:/6kLemzuc0/alwGFqE/BZ9p3gGdTNswrXfH831MhydA=
 github.com/hwcer/cosnet v1.4.5-0.20261222080534-2d27aac46003 h1:BIFrl64h21vMn2zz3633GYyFo/ZDgEOeky9/xJ9pKLo=
@@ -156,8 +156,8 @@ github.com/hwcer/cosrpc v1.4.3-0.20261222080534-3485208d6e51 h1:+vDQnihV3hGYJDbb
 github.com/hwcer/cosrpc v1.4.3-0.20261222080534-3485208d6e51/go.mod h1:QjHNNKwr8fGMf5WI2jkT/g7tWjdjEcWmoDkzvizwY2Y=
 github.com/hwcer/cosweb v1.4.3-0.20260929012600-447d045d32bc h1:QrR2X+l3SFP646mxwhfiK9ZemXtV3exeQE6YFRMJBg4=
 github.com/hwcer/cosweb v1.4.3-0.20260929012600-447d045d32bc/go.mod h1:eIUgoTPkakXQPn8KstRn/rEDOro0dLKDXiFDnFTTDmA=
-github.com/hwcer/gateway v0.2.3-0.20261215071247-98ad3584ccbd h1:iyITnz3uflsS6DV88WvndekqDxmIYGvKheKgVXWxyx4=
-github.com/hwcer/gateway v0.2.3-0.20261215071247-98ad3584ccbd/go.mod h1:0Lyn3MzTGl2axRq/3v7nDivzoR62X5aA0t9ygFozA6Y=
+github.com/hwcer/gateway v0.2.3-0.20261223040503-9c1b59f1ad2d h1:tSICvEFVXbCPrr4a/D1odYOu+jVVhMX9BlEvynFSRDw=
+github.com/hwcer/gateway v0.2.3-0.20261223040503-9c1b59f1ad2d/go.mod h1:0A8WdbG0r3HI/6Dl+a1dl3a+h2osikW/GZbD0upu0xg=
 github.com/hwcer/logger v0.2.9-0.20260929015922-b9e86c661538 h1:k6SqhablhdEdgrNPC6Y9zPk7542CcGpJmTqUlINlrvQ=
 github.com/hwcer/logger v0.2.9-0.20260929015922-b9e86c661538/go.mod h1:EjeW8zyZPytb4WuWt81dSvlOvdnQ358hD1TwSC3xVW8=
 github.com/hwcer/pubsub v0.0.0-20260928130025-91840971fde7 h1:TMiNW3BW6JWJNDgB3rBrEmV9tor6p3CJepI/LltMfZM=

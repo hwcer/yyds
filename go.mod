@@ -5,12 +5,12 @@ go 1.26.0
 require (
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
-	github.com/hwcer/cosgo v1.8.4-0.20261222141604-b86a081c65a0
+	github.com/hwcer/cosgo v1.8.4-0.20261223040453-813683e1a511
 	github.com/hwcer/cosmo v1.4.2-0.20261222141604-41b2bb9d56a3
 	github.com/hwcer/cosnet v1.4.5-0.20261222080534-2d27aac46003
 	github.com/hwcer/cosrpc v1.4.3-0.20261222080534-3485208d6e51
 	github.com/hwcer/cosweb v1.4.3-0.20260929012600-447d045d32bc
-	github.com/hwcer/gateway v0.2.3-0.20261215071247-98ad3584ccbd
+	github.com/hwcer/gateway v0.2.3-0.20261223040503-9c1b59f1ad2d
 	github.com/hwcer/logger v0.2.9-0.20260929015922-b9e86c661538
 	github.com/hwcer/pubsub v0.0.0-20260928130025-91840971fde7
 	github.com/hwcer/pubsub/transport v0.0.0-20260920082343-816f154f6954
