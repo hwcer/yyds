@@ -76,15 +76,12 @@ func TestFlusherGateClosesTasks(t *testing.T) {
 		t.Fatal("首次调用应仍在准备")
 	}
 	//门已关(单向):后台任务不再开新轮次
-	if RunTask(context.Background(), func(context.Context) {}) {
-		t.Fatal("发起后任务不应获准")
-	}
-	if GoTask(func(context.Context) {}) {
+	if Flusher.Go(func(context.Context) {}) {
 		t.Fatal("发起后异步任务不应获准")
 	}
 	poll(t, false)
 	//终态后门保持关闭(单向,一轮一次)
-	if RunTask(context.Background(), func(context.Context) {}) {
+	if Flusher.Go(func(context.Context) {}) {
 		t.Fatal("终态后任务仍不应获准(门单向)")
 	}
 }

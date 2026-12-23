@@ -3,6 +3,7 @@ package context
 import (
 	"context"
 
+	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/logger"
 	"github.com/hwcer/yyds/errors"
 	"github.com/hwcer/yyds/players"
@@ -179,13 +180,12 @@ func (this *Mutex) Async(uids []string, args any, handle player.AsyncHandle, don
 		handle(locker, args)
 		return nil, nil
 	}
-	//派发前登记(players.GoTask):覆盖投递到批量锁实际执行之间的排队段——
-	//停服准备等占用归零,等的就是这个完整区间(F7)
-	if !players.GoTask(func(ctx context.Context) {
+	//停服感知由 Locker 内部登记承担(newBatch 从投递到归还全程计占用,含排队段,F7)。
+	//本协程投递(SGO 调度)到 Locker 登记之间只有微秒级缝隙:门已关时 Locker 回
+	//ErrServerClosed,由下面的 Alert 留痕,任务不执行——不再外裹 GoTask 双重登记
+	scc.SGO(func(ctx context.Context) {
 		if _, err := players.Locker(uids, args, lh, done...); err != nil {
 			logger.Alert("Mutex.Async 取锁失败,任务未执行:uids=%v,err=%v", uids, err)
 		}
-	}) {
-		logger.Alert("Mutex.Async 未获准执行(停服准备/停止期),任务未执行:uids=%v", uids)
-	}
+	})
 }

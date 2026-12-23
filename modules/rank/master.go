@@ -125,9 +125,9 @@ func (this *master) heartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			//按轮登记(F7,players.RunTask):停服准备/停止期不再发起新一轮结算,
+			//按轮登记(F7,players.Flusher.Go):停服准备/停止期不再发起新一轮结算,
 			//已开始的当轮收尾后占用计数归零
-			players.RunTask(ctx, func(context.Context) { this.worker() })
+			players.Flusher.Go(func(context.Context) { this.worker() })
 			t.Reset(v)
 		}
 	}

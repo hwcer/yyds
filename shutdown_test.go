@@ -125,7 +125,7 @@ func TestShutdownCheck(t *testing.T) {
 			t.Fatal("模拟超时未保留队列")
 		}
 	}
-	if len(lines) != 0 || !players.GoTask(func(ctx context.Context) {
+	if len(lines) != 0 || !players.Flusher.Go(func(ctx context.Context) {
 		<-ctx.Done()
 	}) {
 		t.Fatal("启动未完成或提前输出")

@@ -214,8 +214,9 @@ N 次「等锁 + DB 往返」首尾相接，**扫描周期直接被最慢的那�
 3. `FlushTimeout` 只限制等待在途工作的时间。若还有占用，批量锁的目标可能尚未入队或正在临时让锁，整批延后保存。scc 取消后，daemon 的 `shutdown` 排空迁移队列，等待归还，再对仍在管理器里的玩家补存。未收到事件时由 daemon 直接执行首次保存。补存和实际写库没有强制超时。
 4. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。`Flush.Failed` 保留首次快照，`Failed` 只列残扫后仍未释放的对象及原因，两组明细都含加载中对象。`Locked` 是 `Remaining` 的子集。
 
-后台任务通过 `RunTask(ctx, f)` 同步执行一轮、`GoTask(f)` 异步执行一轮或 `TaskTicker(interval, f)` 定期执行。
+自由后台任务（框架管道之外碰玩家数据的协程）用 `Flusher.Go(f)` 异步执行、`Flusher.Ticker(interval, f)` 按轮定时执行——这是**唯一**需要调用方感知停服的入口。
 每轮都要先登记再判阶段，已进入的任务直到返回才解除占用。长期循环应按轮登记，不能把等待进程取消的整个循环计入在途。
+批量锁等框架管道的停服感知已内化（`Locker` 从投递到归还全程计占用），不要再拿 `Go` 去包它们。
 没有玩家容器的进程同样等待已登记任务。维护期间内部任务仍可运行。
 
 ### 停服准备（F9 Flusher）
@@ -229,7 +230,7 @@ if r, ok := players.Flusher.Prepare(true); ok && r.Ready { /* READY，可发 SIG
 
 - `Flusher.Prepare(maintain bool) (ShutdownReport, bool)` 轮询式幂等：`ok=false` 仍在准备（首次调用已拉起 worker），`ok=true` 已达终态（`Ready` 即 READY、失败看 `Reason`）；`maintain=true` 任何一次调用都拉维护门（进程退出前不解除），`false` 信任网关拦截不动开关
 - `Flusher.Ready() bool` / `Flusher.State()` 便捷查询；状态机 `PrepareIdle→PrepareWorking→PrepareReady|PrepareFailed` 一轮一次
-- 准备门=状态机的工作区间：`state` 离开 `PrepareIdle` 即关（单向），后台任务（`beginTask`）不再开新轮次
+- 准备门=状态机的工作区间：`state` 离开 `PrepareIdle` 即关（单向），后台任务（`occupy`）不再开新轮次
 - worker：等在途占用归零（无上界，卡住=排查信号）→ `Flush()` 一次（与信号路径共用保存执行权）→ 采样核对循环：残留由 `Flusher.Settle()` 主动清欠账（维护期间玩家请求被拒、残留没有自然重试方），未释放等 daemon 回收，`Unresolved`（进程累计，宁严勿松）非零直接 FAILED；全零发布 READY
 - RPC 适配层自行轮询（建议 200ms~1s）并在自身 ctx 超时，超时/断线不得停服、重连续轮同一轮
 - READY 后玩家已全部释放，GM/内网查玩家只能查库；READY 前典型等待为数个 daemon 心跳周期

@@ -1,12 +1,14 @@
 package players
 
 import (
+	"context"
 	"fmt"
 	"runtime/debug"
 	"sync/atomic"
 	"time"
 
 	"github.com/hwcer/cosgo/phase"
+	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/cosgo/times"
 	"github.com/hwcer/cosmo"
 	"github.com/hwcer/logger"
@@ -45,7 +47,7 @@ type flusher struct {
 	//Idle/Working 双源 CAS=重试环
 	saving atomic.Bool
 	//state 准备轮状态机(Idle→Working→Ready|Failed,一轮一次);离开 Idle 即
-	//准备门(单向)——后台任务(beginTask)不再开新轮次。result 为终态报告,
+	//准备门(单向)——后台任务(occupy)不再开新轮次。result 为终态报告,
 	//先 Store 再迁终态
 	state  atomic.Int32
 	result atomic.Pointer[ShutdownReport]
@@ -64,6 +66,47 @@ const (
 // Occupied 当前在途占用计数
 func (f *flusher) Occupied() int64 {
 	return f.occupied.Load()
+}
+
+// occupy 占用一个在途名额:先登记再过准备门(离开 Idle 或 Stopping 后拒绝)。
+// 顺序不能反——先查门再登记的话,查完到登记之间有条缝,Flush 恰好在缝里完成快照。
+// 批量锁不走这里:newBatch 内部有自己的登记(含排队段,门查 Available,分层语义)。
+func (f *flusher) occupy() bool {
+	f.occupied.Add(1)
+	if f.state.Load() != PrepareIdle || !phase.Available() {
+		f.occupied.Add(-1)
+		return false
+	}
+	return true
+}
+
+// Go 带停服门的后台任务:独立协程执行 fn,Flush 等它收尾后才快照保存。
+// 返回 false = 未获准(准备门已关),任务不会执行——这是**唯一**需要调用方
+// 感知停服的后台任务入口;批量锁等框架管道的感知已内化,不要再用本方法包它们
+// (双重登记虽无害但语义混乱)。panic 由 scc 上报。
+func (f *flusher) Go(fn func(context.Context)) bool {
+	if !f.occupy() {
+		logger.Debug("players.Flusher.Go rejected: flush preparing or stopped")
+		return false
+	}
+	scc.SGO(func(ctx context.Context) {
+		defer f.occupied.Add(-1)
+		fn(ctx)
+	})
+	return true
+}
+
+// Ticker 带停服门的轮次任务:每轮单独登记,等待间隔不占占用;门关后轮次
+// 静默跳过(停服尾巴上每 interval 一轮,不值得留痕)。取消方式同 scc.Ticker。
+// 适用形态:自己的 goroutine + 定时轮询(如结算 worker);单次后台活用 Go。
+func (f *flusher) Ticker(interval time.Duration, fn func(context.Context)) context.CancelFunc {
+	return scc.Ticker(interval, func(ctx context.Context) {
+		if !f.occupy() {
+			return
+		}
+		defer f.occupied.Add(-1)
+		fn(ctx)
+	})
 }
 
 // FlushFailed 未能释放的玩家及原因
@@ -207,7 +250,7 @@ func (f *flusher) Prepare(maintain bool) (ShutdownReport, bool) {
 		return *r, true
 	}
 	//实例级 CAS:重复调用零额外协程(不经 go 即拒绝)。离开 Idle 即关准备门
-	//(beginTask 查 state),无需单独的门标志
+	//(occupy 查 state),无需单独的门标志
 	if f.state.CompareAndSwap(PrepareIdle, PrepareWorking) {
 		go f.worker()
 	}

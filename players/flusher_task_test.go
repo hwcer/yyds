@@ -14,7 +14,7 @@ func TestTasksDuringStop(t *testing.T) {
 	manage = nil
 	phase.Set(phase.Started)
 	old := scc.Default
-	scc.Default = scc.New(nil)
+	scc.Default = scc.New(context.Background())
 	defer func() {
 		scc.Cancel()
 		_ = scc.Wait(0)
@@ -24,7 +24,7 @@ func TestTasksDuringStop(t *testing.T) {
 	scc.Default.Catch = func(err error) { caught <- err }
 	entered, resume := make(chan struct{}), make(chan struct{})
 	ticks := 0
-	cancel := TaskTicker(time.Millisecond, func(context.Context) {
+	cancel := Flusher.Ticker(time.Millisecond, func(context.Context) {
 		ticks++
 		if ticks == 1 {
 			panic("测试单轮异常")
@@ -44,7 +44,7 @@ func TestTasksDuringStop(t *testing.T) {
 	<-caught
 	phase.Set(phase.Stopping)
 	no := func(context.Context) { t.Error("停服后不应发起新任务") }
-	if RunTask(context.Background(), no) || GoTask(no) || Flusher.occupied.Load() != 1 {
+	if Flusher.Go(no) || Flusher.occupied.Load() != 1 {
 		t.Error("停止阶段应拒绝新任务并保留在途轮次")
 	}
 	result := make(chan *FlushReport, 1)
