@@ -41,6 +41,15 @@ func playerWithResidual(t *testing.T, lazy bool) (*player.Player, *resetBulk) {
 	}
 	p.Release()
 	manage.Store(p.Key(), p)
+	//用例结束把残留清掉:残留队列数是进程级计数,不清会漏给后面的用例
+	//(Prepare 的 READY 条件里有它)
+	t.Cleanup(func() {
+		b.err = nil
+		p.Lock()
+		p.Reset()
+		p.Release()
+		p.Unlock()
+	})
 	return p, b
 }
 

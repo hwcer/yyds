@@ -110,6 +110,10 @@ func TestLoadLazyMatchesLocker(t *testing.T) {
 // Reset 不能省：少了它会给出一个"非 nil 但 now 是零值"的 Updater —— 能用、不报错、
 // 时间基准是 1 年，是最难查的那类问题。
 func TestLockerReusesInMemoryPlayer(t *testing.T) {
+	//换一个空管理器:整包多轮运行时上一轮的同名玩家还在,被复用的就不是本轮造的
+	old := manage
+	manage = player.NewManage()
+	t.Cleanup(func() { manage = old })
 	uid := testUid(3)
 	want := player.New(uid, false)
 	want.Updater = updater.Default.New(want) //New 出来的 now 是零值,只有 Reset 会设
