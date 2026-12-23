@@ -32,12 +32,16 @@ func init() {
 		return nil
 	})
 	//停服保存(2026-12-22 F3):EventTypStopping 在 scc.Cancel 之前广播(见 cosgo stop),
-	//在这里完成全量保存——所有停止路径(裸 kill / stop.sh / update-server / 运维编排)
-	//自动正确。报告与汇总日志在 Flush 内(防御直调路径同样有留痕),失败不阻塞退出;
-	//Cancel 之后 players daemon 的 shutdown 做增量残扫,构成第二趟兜底。
+	//在这里发起停服保存——所有停止路径(裸 kill / stop.sh / update-server / 运维编排)
+	//自动正确。拿到关服权限的是本监听器时,读到进度流关闭即首轮保存结束(汇总日志
+	//在 players 包内);没拿到权限说明别的调用方已经发起,直接返回,不等、不拿结果——
+	//Cancel 之后 players daemon 的 sweep 会等那次保存结束再做残扫,构成第二趟兜底。
 	cosgo.On(cosgo.EventTypStopping, func() error {
 		flushStarted = time.Now()
-		players.Flusher.Flush()
+		if ch, ok := players.Shutdown.Start(); ok {
+			for range ch {
+			}
+		}
 		return nil
 	})
 }

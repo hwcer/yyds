@@ -77,7 +77,7 @@ func TestMigrateTaskRunRecovers(t *testing.T) {
 // TestReleaseAllEmpty 停服专用的并行释放:空列表直接返回,不能起协程也不能卡住。
 func TestReleaseAllEmpty(t *testing.T) {
 	done := make(chan struct{})
-	go func() { releaseAll(nil); close(done) }()
+	go func() { releaseAll(nil, false); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):

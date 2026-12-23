@@ -10,7 +10,7 @@ import (
 )
 
 func TestTasksDuringStop(t *testing.T) {
-	flushReset(t)
+	shutdownReset(t)
 	manage = nil
 	phase.Set(phase.Started)
 	old := scc.Default
@@ -24,7 +24,7 @@ func TestTasksDuringStop(t *testing.T) {
 	scc.Default.Catch = func(err error) { caught <- err }
 	entered, resume := make(chan struct{}), make(chan struct{})
 	ticks := 0
-	cancel := Flusher.Ticker(time.Millisecond, func(context.Context) {
+	cancel := Shutdown.Ticker(time.Millisecond, func(context.Context) {
 		ticks++
 		if ticks == 1 {
 			panic("测试单轮异常")
@@ -44,23 +44,22 @@ func TestTasksDuringStop(t *testing.T) {
 	<-caught
 	phase.Set(phase.Stopping)
 	no := func(context.Context) { t.Error("停服后不应发起新任务") }
-	if Flusher.Go(no) || Flusher.occupied.Load() != 1 {
+	if Shutdown.Go(no) || Shutdown.occupied.Load() != 1 {
 		t.Error("停止阶段应拒绝新任务并保留在途轮次")
 	}
-	result := make(chan *FlushReport, 1)
-	go func() { result <- Flusher.Flush() }()
+	done := launch()
 	select {
-	case <-result:
+	case <-done:
 		close(resume)
 		t.Fatal("后台任务尚未结束就完成保存")
 	case <-time.After(30 * time.Millisecond):
 	}
 	close(resume)
-	r := <-result
+	res := waitLaunch(t, done, "后台任务结束后保存应完成")
 	cancel()
 	scc.Cancel()
 	_ = scc.Wait(0)
-	if r.Occupied != 0 || ticks != 2 {
-		t.Fatalf("保存后占用 %d，轮次 %d", r.Occupied, ticks)
+	if e := last(t, res.events); !res.ok || e.Report.Occupied != 0 || ticks != 2 {
+		t.Fatalf("保存后占用 %d，轮次 %d", e.Report.Occupied, ticks)
 	}
 }

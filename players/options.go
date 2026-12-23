@@ -57,11 +57,20 @@ var Options = struct {
 	//日志里持续出现"状态迁移队列已满"就是该调大的信号。
 	MigrateWorker int
 
-	//FlushTimeout players.Flush 等待在途占用归零的上界。
+	//FlushTimeout 首轮保存(Shutdown.Start)等待在途占用归零的上界。
 	//
-	//超时**不取消任何东西**(不强杀):只是停止等待,把未归零的占用记进 FlushReport——
-	//flush 卡住=要排查的信号,不是要绕过的障碍。零值兜底 30 秒。
+	//超时**不取消任何东西**(不强杀):只是停止等待,把未归零的占用记进 FlushReport,
+	//余下的交给退出前的残扫——保存卡住=要排查的信号,不是要绕过的障碍。零值兜底 30 秒。
 	FlushTimeout time.Duration
+
+	//FlushRetryInterval 停服保存时有对象没能释放(数据库不可用、加载未完成等)时的重试间隔。
+	//
+	//🔴 不设时限:每隔这段时间对剩余对象再释放一轮,直到全部释放,或经
+	//players.Shutdown.Force() 强制收尾(做完手上这一轮后不再等待)。每轮的结果
+	//投一件到进度流(Shutdown.Start 的返回值),同时打一行汇总(键 shutdown-retry=),
+	//运维工具据此知道进程为什么退不出去。数据库短暂断开因此不再丢玩家数据。
+	//零值或负数不重试(首轮只试一次,随后的残扫再试一次)。默认 5 秒。
+	FlushRetryInterval time.Duration
 }{
 	MemoryPlayer:  2000,
 	MemoryRelease: 100,
@@ -70,10 +79,12 @@ var Options = struct {
 	Heartbeat:      5,   //daemon 扫描间隔
 	ConnectedTime:  120, //无心跳多久算假死
 	DisconnectTime: 120, //断线多久算掉线
-	OfflineTime:    60,  //掉线多久进回收站
+	OfflineTime:    60,  //掉线多久算进回收站
 
 	MigrateWorker: 4,
 	FlushTimeout:  time.Second * 30,
+
+	FlushRetryInterval: time.Second * 5,
 }
 
 // Preload 预加载数据源。不实现则跳过预加载,玩家全部按需加载

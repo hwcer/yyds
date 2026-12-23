@@ -145,12 +145,20 @@ func recycling(p *player.Player) {
 // manage.Delete 在锁内直接做:
 // 全库不存在「持管理器锁等玩家锁」的路径（见 migrateTask 注释）,同向安全。
 func released(p *player.Player) {
+	if err := releasedErr(p); err != nil {
+		logger.Alert("Players.release uid:%v,err:%v", p.Uid(), err)
+	}
+}
+
+// releasedErr released 的主体:卸载并移出管理器,失败回传原因(状态已还原);
+// 状态不允许释放的回 nil——那不是写失败,调用方按状态归类。
+func releasedErr(p *player.Player) error {
 	status := atomic.LoadInt32(&p.Status)
 	if status != player.StatusOffline && status != player.StatusTerminated {
-		return
+		return nil
 	}
 	if !atomic.CompareAndSwapInt32(&p.Status, status, player.StatusReleased) {
-		return
+		return nil
 	}
 	//Released 是卸载期间的拒绝态。Reset 或 Unload 抛出 panic 也必须还原，
 	//否则执行池 recover 后会把仍在管理器里的对象误报为释放成功。
@@ -167,16 +175,16 @@ func released(p *player.Player) {
 	if err != nil {
 		atomic.StoreInt32(&p.Status, status) //还原成进来时的状态,Terminated 不能退化成 Offline 被复活
 		p.Release()
-		logger.Alert("Players.release uid:%v,err:%v", p.Uid(), err)
-		return
+		return err
 	}
 	manage.Delete(p.Key())
+	return nil
 }
 
 func worker() {
 	//覆盖已经开始的扫描和投递。Stopping 后不再启动下一轮扫描。
-	Flusher.occupied.Add(1)
-	defer Flusher.occupied.Add(-1)
+	Shutdown.occupied.Add(1)
+	defer Shutdown.occupied.Add(-1)
 	if !phase.Available() {
 		return
 	}
@@ -303,7 +311,7 @@ func daemon(ctx context.Context) {
 	t := time.Second * time.Duration(Options.Heartbeat)
 	timer := time.NewTimer(t)
 	defer timer.Stop()
-	defer shutdown()
+	defer sweep()
 	for {
 		select {
 		case <-ctx.Done():
@@ -322,29 +330,28 @@ func daemon(ctx context.Context) {
 	}
 }
 
-// shutdown daemon 退出时的兜底(2026-12-22 F3 起两分支):
+// sweep daemon 退出时的收尾(2026-12-22 F3 起两分支):
 //
-//	正常路径  EventTypStopping 已在 scc.Cancel 之前跑完 Flusher.Flush(report != nil)
-//	          ——这里只做增量残扫:等执行池排空后,把 Flush 之后才变可释放的尾巴
-//	          (Loading 转正、执行池遗留)再放一遍,逐玩家 CAS 幂等。
-//	防御路径  事件未触发(未到 Started 即退出等):直接调 Flush 完整保存,
-//	          幂等由 Flusher 的 saving CAS + report 原子发布保证。
-func shutdown() {
+//	正常路径  EventTypStopping 已在 scc.Cancel 之前跑完首轮保存(report != nil)
+//	          ——这里只做增量残扫:等执行池排空后,把首轮保存之后才变可释放的尾巴
+//	          (在途超时的、Loading 转正、执行池遗留)再放一遍,逐玩家 CAS 幂等。
+//	防御路径  停服事件未触发(未到 Started 即退出等):这里发起首轮保存并等它结束。
+//
+// 两条路径上没能释放的对象都进重试循环(不设时限,见 retry);首轮保存已因强制
+// 收尾的不再起轮。残扫在进度流关闭之后,只打日志。
+func sweep() {
 	//两条路径都先排空执行池，否则早期退出时最后一轮投递可能无人消费。
 	migrateWait()
 	migrateDrain()
-	report := Flusher.report.Load()
-	if report == nil {
-		report = Flusher.Flush()
-		if report.Occupied == 0 {
-			return
-		}
+	Shutdown.Start() //防御路径:停服事件没触发时由这里发起;已发起过则什么都不做
+	<-Shutdown.done  //等首轮保存结束(可能就是上一行刚发起的)
+	if e := Shutdown.final.Load(); e != nil && e.State == RetryForced {
+		return
 	}
-	//首次超时的请求此时已收到取消信号。等归还后再取快照，避免遗漏排队期间新建的对象。
-	if report.Occupied > 0 {
-		for Flusher.occupied.Load() > 0 {
-			time.Sleep(20 * time.Millisecond)
-		}
+	if r := Shutdown.report.Load(); r != nil && r.Occupied > 0 {
+		//首次超时的请求此时已收到取消信号。等归还后再取快照，避免遗漏排队期间新建的对象。
+		//强制收尾:不再等在途归还,能释放的先放一轮(还持着锁的记为未释放)。
+		Shutdown.waitInflight()
 	}
 	rel := collect()
 	if len(rel) == 0 {
@@ -352,7 +359,11 @@ func shutdown() {
 	}
 	//并行释放并等齐:每个脏玩家一次 BulkWrite,串行跑的话停服时间 = 玩家数 × 一次 DB 往返。
 	//不能借用执行池 —— 此刻 scc 的 ctx 已经 Done,池里的 worker 正在退出,见 releaseAll。
-	if failed := releaseAll(rel); failed > 0 {
-		logger.Alert("停服增量残扫:剩余 %d 个对象仍未释放", failed)
+	r := releaseAll(rel, false)
+	if r.failed > 0 && retryable() {
+		r = Shutdown.retry(r, false)
+	}
+	if r.failed > 0 && !r.forced {
+		logger.Alert("停服增量残扫:剩余 %d 个对象仍未释放", r.failed)
 	}
 }

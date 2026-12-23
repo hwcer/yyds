@@ -209,29 +209,76 @@ N 次「等锁 + DB 往返」首尾相接，**扫描周期直接被最慢的那�
 
 ### 优雅关闭
 
-1. 进程进入 `phase.Stopping` 后拒绝新访问。装配层在 `EventTypStopping` 同步执行 `Flusher.Flush()`，此时 scc 尚未取消。
-2. 单玩家访问、批量锁（含排队）、daemon 扫描与已投递的迁移任务均在执行前登记。等占用归零后取快照，补断线、离线事件，再按 `MigrateWorker` 并行释放。首次结果保存在 `FlushReport`，重复调用返回同一份只读报告。
-3. `FlushTimeout` 只限制等待在途工作的时间。若还有占用，批量锁的目标可能尚未入队或正在临时让锁，整批延后保存。scc 取消后，daemon 的 `shutdown` 排空迁移队列，等待归还，再对仍在管理器里的玩家补存。未收到事件时由 daemon 直接执行首次保存。补存和实际写库没有强制超时。
-4. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。`Flush.Failed` 保留首次快照，`Failed` 只列残扫后仍未释放的对象及原因，两组明细都含加载中对象。`Locked` 是 `Remaining` 的子集。
+1. 进程进入 `phase.Stopping` 后拒绝新访问。装配层在 `EventTypStopping` 调 `Shutdown.Start()`，此时 scc 尚未取消。
+2. 单玩家访问、批量锁（含排队）、daemon 扫描与已投递的迁移任务均在执行前登记。等占用归零后取快照，补断线、离线事件，再按 `MigrateWorker` 并行释放。
+3. `FlushTimeout` 只限制等待在途工作的时间。若还有占用，批量锁的目标可能尚未入队或正在临时让锁，整批延后保存：首轮带着占用让位（最终事件 `RetryBusy`）。scc 取消后，daemon 的 `sweep` 排空迁移队列，等归还，再对仍在管理器里的玩家补存。未收到事件时由 `sweep` 自己发起首轮保存。补存和实际写库没有强制超时。
+4. 有对象没能释放（数据库不可用、加载未完成等）时**不设时限**：每隔 `FlushRetryInterval` 对仍在管理器里的对象再释放一轮，直到全部释放或经 `Shutdown.Force()` 强制收尾。数据库短暂断开不再丢玩家数据。首轮保存和兜底残扫两条路径都走这一套。
+5. 在 `EventTypStopped` 用 `CheckShutdown(cosmo.Unresolved())` 获取最终核对结果。第二返回值只表示结果可读。`Flush.Failed` 保留首次快照，`Failed` 只列残扫后仍未释放的对象及原因，两组明细都含加载中对象。`Locked` 是 `Remaining` 的子集。
 
-自由后台任务（框架管道之外碰玩家数据的协程）用 `Flusher.Go(f)` 异步执行、`Flusher.Ticker(interval, f)` 按轮定时执行——这是**唯一**需要调用方感知停服的入口。
+#### 发起与进度流
+
+```go
+progress, ok := players.Shutdown.Start() // 关服权限：一轮一次，首个调用者拿到
+```
+
+- 关服权限就是对关门标志做 CAS，**不保证调用者唯一**：拿到权限的调用者返回 `(progress, true)`，其余返回 `(nil, false)`——不等、不读流、不拿结果。正常只会发起一次（信号路径上是 `EventTypStopping` 的监听器），谁来发起都行；运维脚本自己发起时自己保存和处理这条流
+- 调用方不被阻塞：保存跑在另一个协程里。关门同时就是门——`Serviceable`/`Available`/`Started`、后台任务轮次从此一律拒绝新访问，不依赖 `phase.Stopping`（接口在信号之前发起时靠它关）
+- 进度流每轮结束投一件 `RetryEvent`，首轮保存结束前投最终事件（带 `Report`）然后关闭。**只能有一个读者**，取走即没。容量 100，投递永不等待，满了丢最旧的一件，最终事件一定排在最后
+
+最终事件看结果：
+
+| | |
+|---|---|
+| `RetrySuccess` | 全部释放 |
+| `RetryForced` | 强制收尾，没保存的对象在 `Report.Failed`（丢失名单） |
+| `RetryFail` | 没存完就不再重试（重试间隔为零），余下的交给退出前的残扫 |
+| `RetryBusy` | 还没起轮：等在途归还超时或被强制截断，让位给退出前的残扫 |
+
+每件的 `Error` 是这一轮未释放对象里**出现最多的那个原因**（`RetrySuccess` 为 nil）：写失败的回原始错误；状态不允许释放的回 `ErrNotReleasable`（包装后带状态名，`errors.Is` 可判）；在途未归还的回 `ErrInFlight`。
+
+进度流只覆盖首轮保存。残扫在 `scc.Cancel` 之后，那时流已关闭，只能看日志和退出自检行。
+
+#### 汇总日志
+
+进程退不出去时，等待期间每隔一个重试间隔留一行汇总（`Alert`），运维工具据此判断原因：
+
+```text
+玩家停服保存:total=120 released=0 remaining=120 locked=0 failed=120 occupied=3 elapsed=30s
+玩家停服保存重试:shutdown-retry=busy round=0 remaining=3 elapsed=30s reason="在途请求未归还"
+玩家停服保存重试:shutdown-retry=fail round=3 remaining=12 elapsed=35s reason="connection refused"
+玩家停服保存重试:shutdown-retry=success round=5 elapsed=25s
+玩家停服保存重试:shutdown-retry=forced round=8 remaining=4 elapsed=1m40s reason="connection refused"
+```
+
+- 状态取 `shutdown-retry=`（枚举 `RetryState` 的小写）：`busy` 还没起轮，在等在途占用归还；`fail` 这一轮之后仍有对象没释放，继续重试；`success` 全部释放；`forced` 强制收尾，仍有对象没释放
+- `round` 轮次；`remaining` 这一行时仍未释放的对象数（`busy` 为在途占用数，等的就是它）；`elapsed` 自停服保存流程起点起算；`reason` 同进度流的 `Error`，只留出现最多的那一个
+- 每轮结果同时进两处：首轮保存的进度流（每轮一件）和这里的汇总行。残扫在进度流关闭之后，只有汇总行
+- 首轮逐玩家打 `Players.release uid:…,err:…` 明细，之后的轮每轮只有这一行；首轮一轮就全部释放的只有「玩家停服保存:」那行
+- `busy` 有两个来源：首轮保存等在途归还超时（最终事件，`round=0`）；残扫与停服准备里等在途归还（只有汇总行，`round` 为已等待的间隔数）。归还即结束，不等满当前间隔
+
+强制收尾 `players.Shutdown.Force()`：只置位不复位，置位入口由调用方（运维接口）决定。语义是**做完手上这一轮**——标志落在轮间等待里就再起一轮；之后不再等待，带着剩余对象返回，兜底残扫不再起轮。等在途归还的等待同样提前结束，在途请求还持着锁的对象不强等，记为「在途请求未归还」。没保存成功的对象随进程退出丢失，最终事件（`RetryForced`）的 `Report.Failed` 是丢失名单。
+
+`FlushRetryInterval` 为零或负数时不重试，保留原行为：首轮只试一次，随后的兜底残扫再试一次，等待在途归还时不留汇总行。强制收尾照常生效。
+
+自由后台任务（框架管道之外碰玩家数据的协程）用 `Shutdown.Go(f)` 异步执行、`Shutdown.Ticker(interval, f)` 按轮定时执行——这是**唯一**需要调用方感知停服的入口。
 每轮都要先登记再判阶段，已进入的任务直到返回才解除占用。长期循环应按轮登记，不能把等待进程取消的整个循环计入在途。
 批量锁等框架管道的停服感知已内化（`Locker` 从投递到归还全程计占用），不要再拿 `Go` 去包它们。
 没有玩家容器的进程同样等待已登记任务。维护期间内部任务仍可运行。
 
-### 停服准备（F9 Flusher）
+### 停服准备（F9）
 
-停服正确性由信号内建语序保证；`players.Flusher` 是运维在 SIGTERM 之前的**选择性前置**——一次「等在途→全量保存→核对→就绪」的编排对象，与关机解耦（关机只是使用场景）。
-形态为 `players/flusher.go` 的 `type flusher struct` + 全局 `var Flusher = flusher{}`：本包为全量保存新增的全部状态（占用计数、准备门、首次报告、准备轮状态机、`Unresolved` 回调）统一挂这一个实例（init 默认接 `cosmo.Unresolved`，宿主自定义持久层直接覆盖该字段；退出自检行的计数走 `ShutdownCheck`，与本处互不相关）：
+停服正确性由信号内建语序保证；`players.Shutdown.Prepare` 是运维在 SIGTERM 之前的**选择性前置**——一次「等在途→全量保存→核对→就绪」的编排，与关机解耦（关机只是使用场景）。
+本包为停服保存新增的全部状态（占用计数、关服权限、进度流、首次报告、准备轮状态机、`Unresolved` 回调）统一挂在全局 `var Shutdown = shutdown{}` 上（`players/shutdown.go`；init 默认接 `cosmo.Unresolved`，宿主自定义持久层直接覆盖该字段；退出自检行的计数走 `ShutdownCheck`，与此处互不相关）：
 
 ```go
-if r, ok := players.Flusher.Prepare(true); ok && r.Ready { /* READY，可发 SIGTERM */ }
+if r, ok := players.Shutdown.Prepare(true); ok && r.Ready { /* READY，可发 SIGTERM */ }
 ```
 
-- `Flusher.Prepare(maintain bool) (ShutdownReport, bool)` 轮询式幂等：`ok=false` 仍在准备（首次调用已拉起 worker），`ok=true` 已达终态（`Ready` 即 READY、失败看 `Reason`）；`maintain=true` 任何一次调用都拉维护门（进程退出前不解除），`false` 信任网关拦截不动开关
-- `Flusher.Ready() bool` / `Flusher.State()` 便捷查询；状态机 `PrepareIdle→PrepareWorking→PrepareReady|PrepareFailed` 一轮一次
+- `Shutdown.Prepare(maintain bool) (ShutdownReport, bool)` 轮询式幂等：`ok=false` 仍在准备（首次调用已拉起 worker），`ok=true` 已达终态（`Ready` 即 READY、失败看 `Reason`）；`maintain=true` 任何一次调用都拉维护门（进程退出前不解除），`false` 信任网关拦截不动开关
+- `Shutdown.Ready() bool` / `Shutdown.State()` 便捷查询；状态机 `PrepareIdle→PrepareWorking→PrepareReady|PrepareFailed` 一轮一次
 - 准备门=状态机的工作区间：`state` 离开 `PrepareIdle` 即关（单向），后台任务（`occupy`）不再开新轮次
-- worker：等在途占用归零（无上界，卡住=排查信号）→ `Flush()` 一次（与信号路径共用保存执行权）→ 采样核对循环：残留由 `Flusher.Settle()` 主动清欠账（维护期间玩家请求被拒、残留没有自然重试方），未释放等 daemon 回收，`Unresolved`（进程累计，宁严勿松）非零直接 FAILED；全零发布 READY
+- worker：等在途占用归零（无上界，卡住=排查信号；开着重试时每个间隔打一行 `shutdown-retry=busy`）→ `Shutdown.Start()` 发起首轮保存并等它结束（与信号路径共用同一份关服权限：先到者发起，后到者等它结束；有对象没释放就在里面按间隔一直重试，见「优雅关闭」）→ 采样核对循环：残留由 `Shutdown.Settle()` 主动清欠账（维护期间玩家请求被拒、残留没有自然重试方），未释放等 daemon 回收，`Unresolved`（进程累计，宁严勿松）非零直接 FAILED；全零发布 READY
+- 强制收尾：准备期间 `Shutdown.Force()` 置位后不再等待。全部已释放仍发布 READY；否则发布 FAILED，`Reason` 为 `forced`（保存已因强制收尾，或在途没归还就收尾），轮询侧不会永远停在准备中
 - RPC 适配层自行轮询（建议 200ms~1s）并在自身 ctx 超时，超时/断线不得停服、重连续轮同一轮
 - READY 后玩家已全部释放，GM/内网查玩家只能查库；READY 前典型等待为数个 daemon 心跳周期
 
@@ -257,7 +304,7 @@ shutdown-step timeout system=framework ms=120 sid=11 notify=ok deploy=job7 proce
 
 - `ms` 从首次保存开始计时。`notify` 为 `ok`、`fail` 或未配置中控时的 `skip`。
 - `failed` 为进程内累计丢弃的确定性写入失败条数，非零报 `fail reason=write-failed`。通知失败、标识非法、采样失败或缺少首次报告报 `fail reason=error`。缺项不可按零处理。
-- `unknown` 为仍待重试的队列数。`left`、`locked`、`occupied` 分别为最终未释放、其中加载中、仍在途的数量。没有上述失败时，这四项任一非零报 `timeout`，全部清零报 `ok`。
+- `unknown` 为仍待重试的队列数。`left`、`locked`、`occupied` 分别为最终未释放、其中加载中、仍在途的数量。没有上述失败时，这四项任一非零报 `timeout`，全部清零报 `ok`。强制收尾（`shutdown-retry=forced`）后同样按最终值判定，自检行不区分是否强制。
 - `first_*` 只用于排查首次保存情况，不计入最终判定。自检行不含玩家标识和原始错误。
 
 ## 配置参数
@@ -271,7 +318,10 @@ players.Options.MemoryPlayer   = 2000 // 常驻内存玩家数量
 players.Options.MemoryRelease  = 100  // 回收触发余量，缓存 >= MemoryPlayer + MemoryRelease 时开始清理
 players.Options.ReleaseBatch   = 100  // 每个 tick 释放一批的大小
 players.Options.FlushTimeout   = 30 * time.Second // 等待占用归零上限
+players.Options.FlushRetryInterval = 5 * time.Second // 停服释放失败的重试间隔（零/负不重试）
 players.Options.MigrateWorker  = 4    // 状态迁移执行池并发度
+players.Shutdown.Force()               // 强制收尾：做完手上这一轮后不再等待，见「优雅关闭」
+players.Shutdown.Start()               // 发起停服保存：(进度流, 是否拿到关服权限)，见「优雅关闭」
 ```
 
 批量锁那条队列的深度与排队超时**不是配置项**（`manage.go` 里的 `batchCap` / `batchTimeout`）——
@@ -290,10 +340,12 @@ players/
 ├── manage.go      // 玩家管理器 + 单玩家取用（get / load）
 ├── batch.go       // 批量锁：同时取得多个玩家（context.Mutex 的底座）
 ├── service.go     // 可服务性判定（启动状态 + 维护开关）
-├── daemon.go      // 守护协程：扫描收集状态迁移、优雅关闭
-├── migrate.go     // 状态迁移执行池（daemon 只收集，迁移在这里跑）
+├── daemon.go      // 守护协程：扫描收集状态迁移，退出时残扫（sweep）
+├── migrate.go     // 状态迁移执行池（daemon 只收集，迁移在这里跑）+ 停服释放
+├── shutdown.go    // 停服保存：关服权限、进度流、重试、强制收尾、停服准备
+├── check.go       // 退出核对采样（CheckShutdown）
 ├── preload.go     // 启动时预加载活跃玩家
 ├── options.go     // 配置参数
-├── emitter.go     // 生命周期事件定义
+├── events.go      // 生命周期事件定义
 └── player/        // Player 结构体、状态常量、玩家锁、核心方法
 ```

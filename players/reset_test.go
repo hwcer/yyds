@@ -22,7 +22,7 @@ func (b *resetBulk) Submit() error {
 
 func playerWithResidual(t *testing.T, lazy bool) (*player.Player, *resetBulk) {
 	t.Helper()
-	flushReset(t)
+	shutdownReset(t)
 	phase.Set(phase.Started)
 	b := &resetBulk{err: errors.New("批写失败")}
 	m := updater.New()
@@ -61,8 +61,8 @@ func TestResetRejectsPlayerAccess(t *testing.T) {
 	other := testUid(92)
 	check := func(name string, err error, attempts int) {
 		t.Helper()
-		if err != b.err || called != 0 || b.calls != attempts || p.Error != nil || Flusher.occupied.Load() != 0 {
-			t.Fatalf("%s 错误 %v，回调 %d 次，提交 %d 次，残留错误 %v，占用 %d", name, err, called, b.calls, p.Error, Flusher.occupied.Load())
+		if err != b.err || called != 0 || b.calls != attempts || p.Error != nil || Shutdown.occupied.Load() != 0 {
+			t.Fatalf("%s 错误 %v，回调 %d 次，提交 %d 次，残留错误 %v，占用 %d", name, err, called, b.calls, p.Error, Shutdown.occupied.Load())
 		}
 	}
 	check("Get", Get(uid, handle), 2)

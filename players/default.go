@@ -170,10 +170,10 @@ func Locker(uid []string, args any, handle player.LockerHandle, done ...func()) 
 		return nil, err
 	}
 	//排队段计入占用:批量锁经 await 单 worker 队列,从投递到实际执行之间有排队
-	//间隔——prepare/Flush 等占用归零,等的必须是完整区间(F9;batch.call 内还有
+	//间隔——停服准备/首轮保存等占用归零,等的必须是完整区间(F9;batch.call 内还有
 	//一层计数,嵌套 +1/+1 平衡归零,无害)
-	Flusher.occupied.Add(1)
-	defer Flusher.occupied.Add(-1)
+	Shutdown.occupied.Add(1)
+	defer Shutdown.occupied.Add(-1)
 	return newBatch(uid, args, handle, done...)
 }
 

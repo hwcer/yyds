@@ -54,9 +54,9 @@ func newManage() {
 
 // get 只获取在线玩家。公开入口见 Get
 func get(uid string, handle player.Handle) error {
-	//先登记再判阶段。否则通过 Available 后被挂起的调用会被 Flush 漏掉。
-	Flusher.occupied.Add(1)
-	defer Flusher.occupied.Add(-1)
+	//先登记再判阶段。否则通过 Available 后被挂起的调用会被停服保存漏掉。
+	Shutdown.occupied.Add(1)
+	defer Shutdown.occupied.Add(-1)
 	if err := Available(); err != nil {
 		return err
 	}
@@ -91,8 +91,8 @@ func get(uid string, handle player.Handle) error {
 // lazy 与 Player.Loading / updater.Loading 的同名参数同义。
 func load(uid string, test, lazy bool, handle player.Handle) (err error) {
 	//同 get，覆盖 acquire、Loading 和归还玩家的全过程。
-	Flusher.occupied.Add(1)
-	defer Flusher.occupied.Add(-1)
+	Shutdown.occupied.Add(1)
+	defer Shutdown.occupied.Add(-1)
 	if err = Available(); err != nil {
 		return err
 	}
