@@ -16,15 +16,16 @@ import (
 
 // 本文件钉停服语义:服务窗口跟随 phase、占用计数配对、关服权限、进度流与报告。
 
-// shutdownReset 还原 Shutdown 的状态(报告、权限、占用、准备门、强制标志都是一次性的
-// 进程级事实,不清掉会让后续用例拿到旧结果;准备门单向、一轮一次,不在用例间复位
+// shutdownReset 还原 Shutdown 的状态(报告、权限、占用、强制标志都是一次性的
+// 进程级事实,不清掉会让后续用例拿到旧结果;闸门一轮一次,不在用例间复位
 // 会把后续任务用例的门全关掉)。
 //
 // 顺带把停服释放的重试关掉(恢复原值留在 Cleanup):默认间隔下,用例里故意留下的
 // 不可释放对象(加载中等)会让保存无限重试、用例挂死;重试本身由 retry_test.go
 // 显式设间隔来测。
 //
-// 进度流和结束信号是一次性的通道(用完即关闭),每条用例换一对新的。
+// 进度流和结束信号是每轮一对的一次性通道(Flush 时新建,用完即关闭),用例间把
+// current 清空即可归零。
 //
 // 同理关掉 updater 的灾难保护:失败提交的连续计数是进程级的,攒到
 // updater.BulkWriteMaxFails 就置灾难位,此后请求的 Reset 一律被拒,约 1 秒后才由
@@ -34,8 +35,7 @@ func shutdownReset(t *testing.T) {
 	reset(t)
 	manage = player.NewManage()
 	Shutdown.closing.Store(false)
-	Shutdown.done = make(chan struct{})
-	Shutdown.progress = make(chan RetryEvent, progressCap)
+	Shutdown.current.Store(nil)
 	interval := Options.FlushRetryInterval
 	Options.FlushRetryInterval = 0
 	maxFails := updater.BulkWriteMaxFails
@@ -47,17 +47,16 @@ func shutdownReset(t *testing.T) {
 		Shutdown.final.Store(nil)
 		Shutdown.occupied.Store(0)
 		Shutdown.closing.Store(false)
-		Shutdown.state.Store(PrepareIdle)
-		Shutdown.result.Store(nil)
+		Shutdown.current.Store(nil)
 		Shutdown.force.Store(false)
 		Shutdown.saveAt.Store(0)
 		Shutdown.Unresolved = cosmo.Unresolved //回 init 默认
 	})
 }
 
-// start 发起停服保存;拿到权限时读到进度流关闭,返回全部事件。没拿到权限返回 (nil, false)
-func start() ([]RetryEvent, bool) {
-	ch, ok := Shutdown.Start()
+// flush 发起停服保存;拿到权限时读到进度流关闭,返回全部事件。没拿到权限返回 (nil, false)
+func flush() ([]RetryEvent, bool) {
+	ch, ok := Shutdown.Flush()
 	if !ok {
 		return nil, false
 	}
@@ -152,7 +151,7 @@ func TestStartNoContainer(t *testing.T) {
 	shutdownReset(t)
 	manage = nil
 
-	events, ok := start()
+	events, ok := flush()
 	if !ok {
 		t.Fatal("首个调用者应拿到关服权限")
 	}
@@ -163,7 +162,7 @@ func TestStartNoContainer(t *testing.T) {
 	if r := e.Report; r.Total != 0 || r.Released != 0 || r.Remaining != 0 || len(r.Failed) != 0 || r.Occupied != 0 {
 		t.Fatalf("无玩家容器应为空报告,实得 %+v", r)
 	}
-	if ch, ok := Shutdown.Start(); ok || ch != nil {
+	if ch, ok := Shutdown.Flush(); ok || ch != nil {
 		t.Fatal("一轮一次:再发起不应拿到权限")
 	}
 }
@@ -183,7 +182,7 @@ func TestStartOnlyFirstGetsAuthority(t *testing.T) {
 	}
 	done := make(chan gained, 1)
 	go func() {
-		ch, ok := Shutdown.Start()
+		ch, ok := Shutdown.Flush()
 		done <- gained{ch, ok}
 	}()
 	select {
@@ -214,16 +213,18 @@ func TestStartReleasesAll(t *testing.T) {
 	}
 
 	phase.Set(phase.Stopping)
-	select {
-	case <-Shutdown.done:
-		t.Fatal("保存还没发起,结束信号不应关闭")
-	default:
+	if rd := Shutdown.current.Load(); rd != nil {
+		select {
+		case <-rd.done:
+			t.Fatal("保存还没发起,结束信号不应关闭")
+		default:
+		}
 	}
 	if Shutdown.report.Load() != nil {
 		t.Fatal("保存还没发起,不应有报告")
 	}
 
-	events, ok := start()
+	events, ok := flush()
 	if !ok {
 		t.Fatal("首个调用者应拿到关服权限")
 	}
@@ -236,7 +237,7 @@ func TestStartReleasesAll(t *testing.T) {
 		len(r.Failed) != 0 || r.Locked != 0 || r.Occupied != 0 {
 		t.Fatalf("报告错误 %+v", r)
 	}
-	<-Shutdown.done //已关闭,立即返回
+	<-Shutdown.current.Load().done //已关闭,立即通过
 	if f := Shutdown.final.Load(); f == nil || f.State != RetrySuccess || f.Report != r {
 		t.Fatalf("最终事件应已登记:%+v", f)
 	}
@@ -247,7 +248,7 @@ func TestStartReleasesAll(t *testing.T) {
 	}
 
 	//一轮一次:再发起拿不到权限,报告不会被第二轮覆盖
-	if ch, ok := Shutdown.Start(); ok || ch != nil {
+	if ch, ok := Shutdown.Flush(); ok || ch != nil {
 		t.Fatal("一轮一次:再发起不应拿到权限")
 	}
 	if Shutdown.report.Load() != r {
@@ -270,7 +271,7 @@ func TestStartClosesDoor(t *testing.T) {
 	phase.Set(phase.Started)
 	uid := testUid(93)
 
-	if _, ok := start(); !ok {
+	if _, ok := flush(); !ok {
 		t.Fatal("首个调用者应拿到关服权限")
 	}
 	if err := Serviceable(); err != errors.ErrServerClosed {
@@ -387,7 +388,7 @@ func TestStartTimeoutBeforeCancel(t *testing.T) {
 	}
 	resultc := make(chan result, 1)
 	go func() {
-		events, ok := start()
+		events, ok := flush()
 		resultc <- result{events, ok}
 	}()
 	var res result
@@ -441,7 +442,7 @@ func TestCheckShutdownStillLocked(t *testing.T) {
 	p := player.New(testUid(89), false)
 	atomic.StoreInt32(&p.Status, player.StatusLocked)
 	manage.Store(p.Key(), p)
-	events, ok := start()
+	events, ok := flush()
 	if !ok {
 		t.Fatal("首个调用者应拿到关服权限")
 	}

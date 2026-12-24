@@ -55,6 +55,7 @@ func start() (err error) {
 	registerProbe(Server)
 	registerCaller(Server)
 	registerPprof(Server)
+	registerShutdown(Server)
 	for _, f := range hooks {
 		f(Server) //业务项目通过 Register 登记的工具
 	}

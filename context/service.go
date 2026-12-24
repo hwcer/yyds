@@ -22,7 +22,7 @@ import (
 所有接口都必须已经登录
 使用updater时必须使用playerHandle.data()来获取updater
 */
-
+var occupied atomic.Int64
 var Service = server.Service(gwcfg.ServiceTypeGame, handlerCaller, handlerFilter)
 var Serialize func(c *Context, reply *Message) ([]byte, error) = serializeDefault
 
@@ -32,6 +32,11 @@ type filterCaller interface {
 
 func NewService(name string) *registry.Service {
 	return server.Service(name, handlerCaller, handlerFilter)
+}
+
+// Occupied 返回当前在途请求数(handlerCaller 在任何门禁判断之前计数,含即将被拒的)
+func Occupied() int64 {
+	return occupied.Load()
 }
 
 func Register(i interface{}, prefix ...string) {
@@ -82,6 +87,10 @@ var handlerFilter server.HandlerFilter = func(node *registry.Node) bool {
 }
 
 var handlerCaller server.HandlerCaller = func(node *registry.Node, sc *cosrpc.Context) (reply any, err error) {
+	//在途请求计数
+	occupied.Add(1)
+	defer occupied.Add(-1)
+
 	//Config 在入口一次性取整份快照:请求内 Payload/Process/ITypes 同世代(见 Context.Config 注释)
 	c := &Context{Context: sc, Config: config.Load()}
 	path := c.ServiceMethod()

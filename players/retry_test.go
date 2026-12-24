@@ -201,7 +201,7 @@ type launched struct {
 func launch() <-chan launched {
 	done := make(chan launched, 1)
 	go func() {
-		events, ok := start()
+		events, ok := flush()
 		done <- launched{events, ok}
 	}()
 	return done
@@ -258,7 +258,7 @@ func TestRetryUntilReleased(t *testing.T) {
 	base := b.Calls() //构造残留那一次提交不计入轮次
 
 	phase.Set(phase.Stopping)
-	events, ok := start()
+	events, ok := flush()
 	if !ok {
 		t.Fatal("首个调用者应拿到关服权限")
 	}
@@ -473,7 +473,7 @@ func TestForceEndsWithHungHolder(t *testing.T) {
 	Shutdown.Force()
 	finished := make(chan struct{})
 	go func() {
-		start()
+		flush()
 		sweep()
 		close(finished)
 	}()
@@ -537,52 +537,62 @@ func TestWaitInflightUntilReturned(t *testing.T) {
 	}
 }
 
-// TestPrepareForcedTerminal 停服准备(进程还活着、SIGTERM 之前)同样一直重试:运维强制后
-// 准备必须给出终态(FAILED、原因 forced),不能让轮询侧永远停在准备中。
-func TestPrepareForcedTerminal(t *testing.T) {
+// TestFlushForcedTerminal 停服保存(Flush,进程还活着)同样一直重试:运维强制后必须
+// 给出强制终态(RetryForced,带剩余对象),不能让 Progress 永远停在 running。
+func TestFlushForcedTerminal(t *testing.T) {
 	shutdownReset(t)
 	retryOptions(t, 20*time.Millisecond)
 	phase.Set(phase.Started)
 	b := &retryBulk{err: errors.New("connection refused"), failUntil: -1}
 	p := retryPlayer(t, testUid(214), b)
-	if _, ok := Shutdown.Prepare(false); ok {
-		t.Fatal("首次调用应仍在准备")
+	if _, ok := Shutdown.Flush(); !ok {
+		t.Fatal("首个调用者应拿到关服权限")
 	}
 	waitCalls(t, b, 3) //构造残留 1 次 + 首轮 + 至少一轮重试:确认卡在重试循环里
-	if _, ok := Shutdown.Prepare(false); ok {
+	if e := Shutdown.final.Load(); e != nil {
 		t.Fatal("全部释放前不应有终态")
 	}
 
 	Shutdown.Force()
-	r := poll(t, false)
-	if r.Ready || r.Reason != RetryForced.String() || r.Remaining != 1 || Shutdown.State() != PrepareFailed {
-		t.Fatalf("强制后应发布 FAILED(forced) 并带着剩余对象:%+v state=%d", r, Shutdown.State())
+	select {
+	case <-Shutdown.current.Load().done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("强制后应给出终态")
+	}
+	e := Shutdown.final.Load()
+	if e.State != RetryForced || e.Remaining != 1 || e.Report == nil || e.Report.Remaining != 1 {
+		t.Fatalf("强制后终态应为 forced 并带着剩余对象:%+v", e)
+	}
+	if p2 := Shutdown.Progress(); p2.State != "forced" || p2.Remaining != 1 {
+		t.Fatalf("Progress 应反映强制终态:%+v", p2)
 	}
 	if _, ok := manage.Load(p.Key()); !ok {
 		t.Fatal("没保存成功的对象应仍在 manage")
 	}
 }
 
-// TestPrepareForcedWithHungHolder 在途请求卡死:准备流程开头在等在途归还——强制后不等,
-// 同样给出终态;持锁中的对象原样留在管理器里。
-func TestPrepareForcedWithHungHolder(t *testing.T) {
+// TestFlushForcedWithHungHolder 在途请求卡死:Flush 开头在等在途归还——强制后不等,
+// 给出 busy 终态(报告记下占用);持锁中的对象原样留在管理器里。
+func TestFlushForcedWithHungHolder(t *testing.T) {
 	shutdownReset(t)
 	retryOptions(t, 20*time.Millisecond)
 	phase.Set(phase.Started)
 	hung := testUid(215)
 	h := newHolder(t, hung)
 	h.wait(t)
-	Shutdown.Prepare(false)
-	time.Sleep(50 * time.Millisecond)
-	if _, ok := Shutdown.Prepare(false); ok {
-		t.Fatal("在途未归还时不应有终态")
+	if _, ok := Shutdown.Flush(); !ok {
+		t.Fatal("首个调用者应拿到关服权限")
 	}
-
 	Shutdown.Force()
-	r := poll(t, false)
+	select {
+	case <-Shutdown.current.Load().done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("强制后应不等在途归还并给出终态")
+	}
 	h.free(t)
-	if r.Ready || r.Reason != RetryForced.String() || r.Occupied != 1 {
-		t.Fatalf("强制后应不等在途归还并给出终态:%+v", r)
+	e := Shutdown.final.Load()
+	if e.State != RetryBusy || e.Report == nil || e.Report.Occupied != 1 {
+		t.Fatalf("强制后应不等在途归还,终态 busy 记下占用:%+v", e)
 	}
 	if _, ok := manage.Load(hung); !ok {
 		t.Fatal("持锁中的对象应仍在 manage")
@@ -600,7 +610,7 @@ func TestProgressDropsOldestWhenFull(t *testing.T) {
 	base := b.Calls()
 
 	phase.Set(phase.Stopping)
-	ch, ok := Shutdown.Start()
+	ch, ok := Shutdown.Flush()
 	if !ok {
 		t.Fatal("首个调用者应拿到关服权限")
 	}
@@ -613,7 +623,7 @@ func TestProgressDropsOldestWhenFull(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	Shutdown.Force()
-	<-Shutdown.done
+	<-Shutdown.current.Load().done
 
 	//流已关闭,里面剩的就是没被丢掉的
 	var events []RetryEvent

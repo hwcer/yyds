@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/hwcer/cosgo"
 	"github.com/hwcer/cosgo/times"
@@ -21,7 +20,6 @@ import (
 )
 
 var mod *Module
-var flushStarted time.Time
 
 func init() {
 	mod = &Module{}
@@ -37,8 +35,7 @@ func init() {
 	//在 players 包内);没拿到权限说明别的调用方已经发起,直接返回,不等、不拿结果——
 	//Cancel 之后 players daemon 的 sweep 会等那次保存结束再做残扫,构成第二趟兜底。
 	cosgo.On(cosgo.EventTypStopping, func() error {
-		flushStarted = time.Now()
-		if ch, ok := players.Shutdown.Start(); ok {
+		if ch, ok := players.Shutdown.Flush(); ok {
 			for range ch {
 			}
 		}
@@ -71,7 +68,6 @@ type ServerStartHandle func(*values.Message) error
 
 type Module struct {
 	ServerStartHandle ServerStartHandle
-	ShutdownCheck     *ShutdownCheck // 可选，启动前配置
 	notify            string
 }
 
@@ -79,12 +75,6 @@ func (this *Module) Id() string {
 	return "yyds"
 }
 func (this *Module) Init() (err error) {
-	if c := this.ShutdownCheck; c != nil {
-		if c.Warn == nil || c.Unresolved == nil || c.Identity == nil {
-			return errors.New("退出自检缺少输出、未解决计数或进程标识回调")
-		}
-		cosgo.On(cosgo.EventTypStopped, this.checkShutdown)
-	}
 	if err = options.Initialize(); err != nil {
 		return err
 	}

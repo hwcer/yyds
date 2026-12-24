@@ -343,8 +343,12 @@ func sweep() {
 	//两条路径都先排空执行池，否则早期退出时最后一轮投递可能无人消费。
 	migrateWait()
 	migrateDrain()
-	Shutdown.Start() //防御路径:停服事件没触发时由这里发起;已发起过则什么都不做
-	<-Shutdown.done  //等首轮保存结束(可能就是上一行刚发起的)
+	Shutdown.Flush() //防御路径:停服事件没触发时由这里发起;已发起过则什么都不做
+	//等本轮保存结束(可能就是上一行刚发起的)。Reset 在 Stopping 之后不可能发生,
+	//这里读到的必是本轮的通道对;拿到已结束的旧轮则立即通过
+	if rd := Shutdown.current.Load(); rd != nil {
+		<-rd.done
+	}
 	if e := Shutdown.final.Load(); e != nil && e.State == RetryForced {
 		return
 	}
@@ -359,11 +363,11 @@ func sweep() {
 	}
 	//并行释放并等齐:每个脏玩家一次 BulkWrite,串行跑的话停服时间 = 玩家数 × 一次 DB 往返。
 	//不能借用执行池 —— 此刻 scc 的 ctx 已经 Done,池里的 worker 正在退出,见 releaseAll。
-	r := releaseAll(rel, false)
-	if r.failed > 0 && retryable() {
-		r = Shutdown.retry(r, false)
+	res := releaseAll(rel, false)
+	if res.failed > 0 && retryable() {
+		res = Shutdown.retry(res, nil)
 	}
-	if r.failed > 0 && !r.forced {
-		logger.Alert("停服增量残扫:剩余 %d 个对象仍未释放", r.failed)
+	if res.failed > 0 && !res.forced {
+		logger.Alert("停服增量残扫:剩余 %d 个对象仍未释放", res.failed)
 	}
 }
