@@ -1,6 +1,7 @@
 package gomcp
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -84,57 +85,40 @@ const Gateway uint64 = 1 << 62
 
 // prepare 确保玩家处于可被调用的状态,返回本次调用要用的 gateway 标识。
 //
-// yyds 的 handlerCaller 用 players.Get 取玩家,它只认「已在内存」的玩家,
-// 对没登录过的直接回 "user not online";而 players.Connected 又要求 gateway 非零,
-// 为零时回 "gateway is empty"。所以这里补两件事:
+// 在同一次后台请求中选取网关并为离线玩家模拟登录。
+// 已在线玩家保留原会话，避免重复触发重连或顶号事件。
 //
-//	玩家已在内存 —— 沿用它当前的 gateway(为零则用 gomcp.Gateway),避免被判定顶号
-//	玩家不在内存 —— 用 players.Login 载入并置为在线,之后由空闲回收机制自然释放
-//
-// 🔴 Login 的 meta 必须带 ServiceMetadataAddress:玩家一经 Login 即 Connected,
-// 后续请求在 handlerCaller 里走「已在线」分支、不会重进 Connected,p.Address
-// 只能随这次 Login 落上。缺了它,req 里带再多地址也没人消费,order/create
-// 传给 master 的 client_ip 恒空(ORDER_CLIENT_IP_EMPTY)。
+// 模拟登录的 meta 必须带 ServiceMetadataAddress。后续请求走已在线分支，
+// 不会再次调用 Connected，缺少地址会导致 order/create 上报的 client_ip 为空。
 func prepare(uid string, gateway uint64, clientIP string) (uint64, error) {
 	if uid == "" {
 		//OAuth 级接口(/oauth /create /select)链路里 online.Create/Select 要网关标挂会话，
 		//MCP 越过网关直调时自己就是网关——不落标会 "gateway is empty"
-		if gateway == 0 {
-			gateway = Gateway
-		}
-		return gateway, nil //无需玩家身份的接口
+		return cmp.Or(gateway, Gateway), nil
 	}
-	gate := gateway
-	var loaded bool
-	_ = players.Get(uid, func(p *player.Player) error {
-		loaded = true
-		if gate == 0 {
-			gate = p.Gateway
+	// Background 在等玩家锁之前登记 Occupied，覆盖本次查询或模拟登录。
+	bs := players.Background(uid, func(p *player.Player) error {
+		gateway = cmp.Or(gateway, p.Gateway, Gateway)
+		if p.Connected() {
+			return nil
 		}
-		return nil
+		return players.Connected(p, map[string]string{
+			gwcfg.ServiceMetadataGateway: strconv.FormatUint(gateway, 10),
+			gwcfg.ServiceMetadataAddress: clientIP,
+			binder.HeaderAccept:          binder.Json.Name(),
+			binder.HeaderContentType:     binder.Json.Name(),
+		})
 	})
-	if gate == 0 {
-		gate = Gateway
+	if err := bs.Submit(); err != nil {
+		return 0, fmt.Errorf("玩家 %s 调用准备失败: %w", uid, err)
 	}
-	if loaded {
-		return gate, nil
-	}
-	meta := map[string]string{
-		gwcfg.ServiceMetadataGateway: strconv.FormatUint(gate, 10),
-		gwcfg.ServiceMetadataAddress: clientIP,
-		binder.HeaderAccept:          binder.Json.Name(),
-		binder.HeaderContentType:     binder.Json.Name(),
-	}
-	if err := players.Login(uid, false, meta, func(*player.Player) error { return nil }); err != nil {
-		return 0, fmt.Errorf("玩家 %s 载入失败(uid 是否存在?):%w", uid, err)
-	}
-	return gate, nil
+	return gateway, nil
 }
 
 // CallOptions 调用可选项。
 type CallOptions struct {
 	Guid     string //OAuthTypeOAuth 级别的接口(如 /roles /create /select)需要
-	Gateway  uint64 //网关标识,留空时自动取玩家当前网关,玩家离线则用 gomcp.Gateway
+	Gateway  uint64 //留空时沿用玩家原网关，没有原网关则用 gomcp.Gateway
 	ClientIP string //伪装的客户端 IP;order/create 等接口会把它带给 master 验参,空则默认 127.0.0.1
 }
 
@@ -172,15 +156,13 @@ func Call(uid, path string, args any, opts ...*CallOptions) (r map[string]any, e
 		per, _ = gwcfg.Authorize.Get(svc, methodPath)
 	}
 
-	//客户端 IP:players daemon 会把 ServiceMetadataAddress 写进 p.Address,
-	//order/create 等接口随单传给 master 验参(ORDER_CLIENT_IP_EMPTY)。开发工具
-	//默认填本机回环,可经 CallOptions.ClientIP 覆盖。归一一次,prepare 的 Login
-	// meta 与本次 RPC 的 req 共用。
+	// 模拟登录和本次 RPC 共用客户端 IP，Connected 会将它写入 p.Address。
+	// 默认使用本机回环，可通过 CallOptions.ClientIP 覆盖。
 	ip := opt.ClientIP
 	if ip == "" {
 		ip = "127.0.0.1"
 	}
-	//🔴 仅 game 服务做玩家准备（Login/网关绑定）——world/social 没有 players 容器，
+	//🔴 仅 game 服务做玩家准备（模拟登录/网关绑定）——world/social 没有 players 容器，
 	//prepare 会报 "server has no player container"。它们是 Select 级接口，uid 由
 	//metadata 直接下发，不需要加载玩家对象。
 	var gate uint64

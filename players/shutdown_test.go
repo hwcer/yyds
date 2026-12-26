@@ -2,40 +2,41 @@ package players
 
 import (
 	"context"
-	"strings"
-	"sync/atomic"
+	"os"
+	"os/exec"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hwcer/cosgo/phase"
-	"github.com/hwcer/cosmo"
+	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/updater"
 	"github.com/hwcer/yyds/errors"
 	"github.com/hwcer/yyds/players/player"
 )
 
-// 本文件钉停服语义:服务窗口跟随 phase、占用计数配对、关服权限、进度流与报告。
+// 本文件钉停服语义:服务窗口跟随 phase、状态机门、Flush 一轮一次、保存释放。
 
-// shutdownReset 还原 Shutdown 的状态(报告、权限、占用、强制标志都是一次性的
-// 进程级事实,不清掉会让后续用例拿到旧结果;闸门一轮一次,不在用例间复位
-// 会把后续任务用例的门全关掉)。
+// shutdownReset 还原 Shutdown 的状态(状态机/报告/本轮通道/脚本组都是
+// 一次性的进程级事实,不清掉会让后续用例拿到旧结果)。
 //
-// 顺带把停服释放的重试关掉(恢复原值留在 Cleanup):默认间隔下,用例里故意留下的
-// 不可释放对象(加载中等)会让保存无限重试、用例挂死;重试本身由 retry_test.go
-// 显式设间隔来测。
-//
-// 进度流和结束信号是每轮一对的一次性通道(Flush 时新建,用完即关闭),用例间把
-// current 清空即可归零。
+// scc 脚本组一经 Cancel 就永久失效，用例间换新。重试间隔由用例显式设置。
 //
 // 同理关掉 updater 的灾难保护:失败提交的连续计数是进程级的,攒到
 // updater.BulkWriteMaxFails 就置灾难位,此后请求的 Reset 一律被拒,约 1 秒后才由
-// 监控协程解除——漏给后面的用例就是一片「Server denied service」。重试用例一轮就是
-// 一次失败提交,很快攒够。
+// 监控协程解除——漏给后面的用例就是一片「Server denied service」。
 func shutdownReset(t *testing.T) {
 	reset(t)
-	manage = player.NewManage()
-	Shutdown.closing.Store(false)
-	Shutdown.current.Store(nil)
+	rearm := func() {
+		Shutdown.mu.Lock()
+		defer Shutdown.mu.Unlock()
+		Shutdown.status.Store(int32(ShutdownStatusNone))
+		Shutdown.report.Store(nil)
+		Shutdown.current = nil
+		Shutdown.scriptsDone = nil
+		Shutdown.scc = scc.New(scc.Default.Context)
+	}
+	rearm()
 	interval := Options.FlushRetryInterval
 	Options.FlushRetryInterval = 0
 	maxFails := updater.BulkWriteMaxFails
@@ -43,45 +44,39 @@ func shutdownReset(t *testing.T) {
 	t.Cleanup(func() {
 		Options.FlushRetryInterval = interval
 		updater.BulkWriteMaxFails = maxFails
-		Shutdown.report.Store(nil)
-		Shutdown.final.Store(nil)
-		Shutdown.occupied.Store(0)
-		Shutdown.closing.Store(false)
-		Shutdown.current.Store(nil)
-		Shutdown.force.Store(false)
-		Shutdown.saveAt.Store(0)
-		Shutdown.Unresolved = cosmo.Unresolved //回 init 默认
+		rearm()
 	})
 }
 
-// flush 发起停服保存;拿到权限时读到进度流关闭,返回全部事件。没拿到权限返回 (nil, false)
-func flush() ([]RetryEvent, bool) {
+// flushXX 发起停服保存并等到终态,返回是否由本次发起。
+func flushXX(t *testing.T) bool {
+	t.Helper()
 	ch, ok := Shutdown.Flush()
 	if !ok {
-		return nil, false
+		return false
 	}
-	var events []RetryEvent
-	for e := range ch {
-		events = append(events, e)
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待停服保存结束超时")
 	}
-	return events, true
+	return true
 }
 
-// last 进度流的最终事件:一定带报告
-func last(t *testing.T, events []RetryEvent) RetryEvent {
+// waitStatus 轮询到目标状态(或超时.Fatal)
+func waitStatus(t *testing.T, want ShutdownStatus, d time.Duration) {
 	t.Helper()
-	if len(events) == 0 {
-		t.Fatal("进度流没有最终事件")
+	deadline := time.Now().Add(d)
+	for Shutdown.Status() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("等待状态 %v 超时,当前 %v", want, Shutdown.Status())
+		}
+		time.Sleep(time.Millisecond)
 	}
-	e := events[len(events)-1]
-	if e.Report == nil {
-		t.Fatalf("最终事件应带报告:%+v", e)
-	}
-	return e
 }
 
 // TestServiceWindowFollowsPhase Serviceable 拒 !Started;Available 到 Stopping 前放行、
-// Stopping 起拒新访问——「Stopping 期间放行在途」不是这里放行,是保存等占用归零。
+// Stopping 起拒新访问——「Stopping 期间放行在途」不是这里放行,是保存等玩家锁归还。
 func TestServiceWindowFollowsPhase(t *testing.T) {
 	shutdownReset(t)
 
@@ -99,6 +94,9 @@ func TestServiceWindowFollowsPhase(t *testing.T) {
 	if err := Serviceable(); err != nil {
 		t.Fatalf("Started 应可服务,实得 %v", err)
 	}
+	if !Shutdown.Healthy() {
+		t.Fatal("正常运行 Shutdown.Available 应为真")
+	}
 
 	phase.Set(phase.Stopping)
 	if err := Serviceable(); err != errors.ErrServerClosed {
@@ -107,6 +105,9 @@ func TestServiceWindowFollowsPhase(t *testing.T) {
 	if err := Available(); err != errors.ErrServerClosed {
 		t.Fatalf("Stopping 起 Available 应拒新访问,实得 %v", err)
 	}
+	if Shutdown.Healthy() {
+		t.Fatal("Stopping 段 Shutdown.Available 应为假")
+	}
 	//维护独立维度:Stopping 段也照常可查可置
 	phase.Maintain(true)
 	if !phase.Maintain() {
@@ -114,93 +115,28 @@ func TestServiceWindowFollowsPhase(t *testing.T) {
 	}
 }
 
-// TestOccupancyBracket 占用计数配对:批量锁执行期间=1,归还完毕=0;
-// 拒绝路径(Get 不在线)返回后计数归零。
-func TestOccupancyBracket(t *testing.T) {
-	shutdownReset(t)
-	phase.Set(phase.Started)
-
-	uid := testUid(80)
-	var inside int64
-	if _, err := newBatch([]string{uid}, nil, func(l player.Locker, _ any) (any, error) {
-		inside = Shutdown.occupied.Load()
-		return nil, nil
-	}); err != nil {
-		t.Fatalf("批量锁:%v", err)
-	}
-	if inside != 1 {
-		t.Fatalf("批量锁执行期间占用应为 1,实得 %d", inside)
-	}
-	if n := Shutdown.occupied.Load(); n != 0 {
-		t.Fatalf("归还完毕占用应归零,实得 %d", n)
-	}
-
-	//拒绝路径只瞬时计数:入口 +1、同步返回即归零——计数在函数第一行(关死
-	//Available 通过后被调度暂停、保存看不见的窗口),调用返回后必须已归零
-	if err := Get(uid, func(*player.Player) error { return nil }); err != errors.ErrNotOnline {
-		t.Fatalf("不在线应回 ErrNotOnline,实得 %v", err)
-	}
-	if n := Shutdown.occupied.Load(); n != 0 {
-		t.Fatalf("拒绝路径返回后占用应归零,实得 %d", n)
-	}
-}
-
-// TestStartNoContainer 没有玩家容器的进程:首个调用者拿到权限,立刻存完(空报告);
-// 一轮一次,再发起拿不到权限。
-func TestStartNoContainer(t *testing.T) {
+// TestFlushNoContainer 没有玩家容器的进程:发起即成功(空遍历),一轮一次。
+func TestFlushNoContainer(t *testing.T) {
 	shutdownReset(t)
 	manage = nil
 
-	events, ok := flush()
-	if !ok {
-		t.Fatal("首个调用者应拿到关服权限")
+	if !flushXX(t) {
+		t.Fatal("首个调用者应拿到发起权")
 	}
-	e := last(t, events)
-	if e.State != RetrySuccess || e.Round != 0 || e.Remaining != 0 || e.Error != nil {
-		t.Fatalf("无玩家容器应立刻存完,最终事件 %+v", e)
+	if Shutdown.Status() != ShutdownStatusSuccess {
+		t.Fatalf("无玩家容器应即刻成功,实得 %v", Shutdown.Status())
 	}
-	if r := e.Report; r.Total != 0 || r.Released != 0 || r.Remaining != 0 || len(r.Failed) != 0 || r.Occupied != 0 {
-		t.Fatalf("无玩家容器应为空报告,实得 %+v", r)
+	rep := Shutdown.Report()
+	if rep == nil || rep.Total != 0 || rep.Released != 0 || len(rep.Failed) != 0 {
+		t.Fatalf("无玩家容器应为空报告,实得 %+v", rep)
 	}
 	if ch, ok := Shutdown.Flush(); ok || ch != nil {
 		t.Fatal("一轮一次:再发起不应拿到权限")
 	}
 }
 
-// TestStartOnlyFirstGetsAuthority 关服权限只归首个调用者:后来者立即拿到 (nil, false),
-// 不等、不读流、不拿结果——保存还在跑也一样。
-func TestStartOnlyFirstGetsAuthority(t *testing.T) {
-	shutdownReset(t)
-	//占住门但不起保存:相当于首个调用者的保存正在进行
-	if !Shutdown.closing.CompareAndSwap(false, true) {
-		t.Fatal("测试前置:占住关门标志失败")
-	}
-
-	type gained struct {
-		ch <-chan RetryEvent
-		ok bool
-	}
-	done := make(chan gained, 1)
-	go func() {
-		ch, ok := Shutdown.Flush()
-		done <- gained{ch, ok}
-	}()
-	select {
-	case g := <-done:
-		if g.ok || g.ch != nil {
-			t.Fatalf("没拿到权限的调用者应立即返回 (nil, false),实得 (%v, %v)", g.ch, g.ok)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("没拿到权限的调用者不应等待")
-	}
-	if Shutdown.report.Load() != nil {
-		t.Fatal("没发起过保存,不应有报告")
-	}
-}
-
-// TestStartReleasesAll 有玩家对象时:全量保存释放、报告计数正确、管理器清空;
-// 结束信号在保存结束后关闭;一轮一次,报告不被覆盖。
-func TestStartReleasesAll(t *testing.T) {
+// TestFlushReleasesAll 有玩家对象时:全量保存释放、报告计数正确、管理器清空。
+func TestFlushReleasesAll(t *testing.T) {
 	shutdownReset(t)
 	phase.Set(phase.Started)
 
@@ -213,66 +149,73 @@ func TestStartReleasesAll(t *testing.T) {
 	}
 
 	phase.Set(phase.Stopping)
-	if rd := Shutdown.current.Load(); rd != nil {
-		select {
-		case <-rd.done:
-			t.Fatal("保存还没发起,结束信号不应关闭")
-		default:
-		}
+	if !flushXX(t) {
+		t.Fatal("首个调用者应拿到发起权")
 	}
-	if Shutdown.report.Load() != nil {
-		t.Fatal("保存还没发起,不应有报告")
+	if Shutdown.Status() != ShutdownStatusSuccess {
+		t.Fatalf("应成功,实得 %v", Shutdown.Status())
 	}
-
-	events, ok := flush()
-	if !ok {
-		t.Fatal("首个调用者应拿到关服权限")
-	}
-	e := last(t, events)
-	if e.State != RetrySuccess || e.Round != 1 || e.Remaining != 0 || e.Error != nil {
-		t.Fatalf("首轮一次全放掉的最终事件错误:%+v", e)
-	}
-	r := e.Report
-	if r.Total != len(uids) || r.Released != r.Total || r.Remaining != 0 ||
-		len(r.Failed) != 0 || r.Locked != 0 || r.Occupied != 0 {
-		t.Fatalf("报告错误 %+v", r)
-	}
-	<-Shutdown.current.Load().done //已关闭,立即通过
-	if f := Shutdown.final.Load(); f == nil || f.State != RetrySuccess || f.Report != r {
-		t.Fatalf("最终事件应已登记:%+v", f)
+	//断言不变量:快照时在册的全部释放(门关之前的迟到加载也会一并入册保存,
+	//Total 不钉死本用例创建的两个——并行用例的迟至协程可能恰好落进本用例窗口)
+	rep := Shutdown.Report()
+	if rep == nil || rep.Released != rep.Total || rep.Remaining != 0 || len(rep.Failed) != 0 {
+		t.Fatalf("报告错误 %+v", rep)
 	}
 	for _, uid := range uids {
 		if _, ok := manage.Load(uid); ok {
 			t.Fatalf("uid=%s 释放后应已移出 manage", uid)
 		}
 	}
-
 	//一轮一次:再发起拿不到权限,报告不会被第二轮覆盖
 	if ch, ok := Shutdown.Flush(); ok || ch != nil {
 		t.Fatal("一轮一次:再发起不应拿到权限")
 	}
-	if Shutdown.report.Load() != r {
+	if Shutdown.Report() != rep {
 		t.Fatal("报告不应被覆盖")
-	}
-
-	// 已保存的报告不被后续残扫覆盖。
-	tail := player.New(testUid(83), false)
-	manage.Store(tail.Key(), tail)
-	sweep()
-	if _, ok := manage.Load(tail.Key()); ok || Shutdown.report.Load() != r {
-		t.Fatal("增量残扫应释放剩余对象并保留首轮报告")
 	}
 }
 
-// TestStartClosesDoor 信号之前经接口发起:门随之关上——请求、玩家访问、后台任务轮次
-// 一律拒绝,不靠 phase.Stopping(否则请求会一边加载玩家、一边被保存释放)。
-func TestStartClosesDoor(t *testing.T) {
+func TestOccupiedNestedPlayerAccess(t *testing.T) {
+	p, _ := heartbeatPlayer(t, player.StatusConnected)
+	check := func(want int64) {
+		t.Helper()
+		if got := Shutdown.Occupied.Get(); got != want {
+			t.Errorf("在途玩家数据操作数为 %d，期望 %d", got, want)
+		}
+	}
+	err := Get(p.Uid(), func(current *player.Player) error {
+		check(1)
+		// 模拟 Context.GetPlayer 临时让出当前玩家锁，外层访问仍在进行。
+		current.Release()
+		current.Unlock()
+		check(1)
+		err := Load(testUid(321), true, func(*player.Player) error {
+			check(2)
+			return nil
+		})
+		current.Lock()
+		check(1)
+		if resetErr := current.Reset(); resetErr != nil {
+			return resetErr
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
+
+// TestFlushClosesDoor 发起后门随之关上——请求、玩家访问、后台脚本一律拒绝,
+// 不靠 phase.Stopping(否则请求会一边加载玩家、一边被保存释放)。
+func TestFlushClosesDoor(t *testing.T) {
 	shutdownReset(t)
 	phase.Set(phase.Started)
 	uid := testUid(93)
 
-	if _, ok := flush(); !ok {
-		t.Fatal("首个调用者应拿到关服权限")
+	ch, ok := Shutdown.Flush()
+	if !ok {
+		t.Fatal("首个调用者应拿到发起权")
 	}
 	if err := Serviceable(); err != errors.ErrServerClosed {
 		t.Fatalf("关门后 Serviceable 应拒,实得 %v", err)
@@ -282,6 +225,9 @@ func TestStartClosesDoor(t *testing.T) {
 	}
 	if Started() {
 		t.Fatal("关门后玩家系统不应再算已启动")
+	}
+	if Shutdown.Healthy() {
+		t.Fatal("关门后 Shutdown.Available 应为假")
 	}
 	if err := Get(uid, func(*player.Player) error {
 		t.Fatal("门关后不应进到回调")
@@ -298,44 +244,108 @@ func TestStartClosesDoor(t *testing.T) {
 	if _, err := Locker([]string{uid}, nil, func(player.Locker, any) (any, error) {
 		t.Fatal("门关后不应进到回调")
 		return nil, nil
-	}); err != errors.ErrServerClosed || Shutdown.occupied.Load() != 0 {
-		t.Fatalf("关门后批量锁应拒且占用归零,实得 %v, %d", err, Shutdown.occupied.Load())
+	}); err != errors.ErrServerClosed {
+		t.Fatalf("关门后批量锁应拒,实得 %v", err)
 	}
-	var ran atomic.Bool
-	if Shutdown.Go(func(context.Context) { ran.Store(true) }) {
-		t.Fatal("关门后一次性后台任务不应获准")
+	if got := Shutdown.Occupied.Get(); got != 0 {
+		t.Fatalf("拒绝玩家访问后应归还计数，剩余 %d", got)
 	}
-	cancel := Shutdown.Ticker(time.Millisecond, func(context.Context) { ran.Store(true) })
+	var ran bool
+	if Shutdown.Go(func(context.Context) { ran = true }) {
+		t.Fatal("关门后一次性后台脚本不应获准")
+	}
+	cancel := Shutdown.Ticker(time.Millisecond, func(context.Context) { ran = true })
 	time.Sleep(10 * time.Millisecond)
 	cancel()
-	if ran.Load() {
-		t.Fatal("关门后后台任务的轮次不应执行")
+	if ran {
+		t.Fatal("关门后台脚本的轮次不应执行")
 	}
-	if Shutdown.occupied.Load() != 0 {
-		t.Fatalf("拒绝之后占用应归零,实得 %d", Shutdown.occupied.Load())
+	select {
+	case <-ch:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待停服保存结束超时")
 	}
 }
 
-// TestSweepWithoutEvent 未收到停止事件(事件没触发):daemon 退出时的 sweep 自己发起保存。
-func TestSweepWithoutEvent(t *testing.T) {
+// daemon 退出不再执行队列中的任务，也不自行发起保存。
+func TestRecyclingStopLeavesSavingToFlush(t *testing.T) {
 	shutdownReset(t)
-	old := migrate
-	t.Cleanup(func() { migrate = old })
-	migrate = make(chan *migrateTask, 1)
+	manage = player.NewManage()
+	queue := make(chan *background, 1)
+	r := backgroundPool{queue: queue}
 
 	p := player.New(testUid(84), false)
 	manage.Store(p.Key(), p)
 	ran := false
-	migratePost(&migrateTask{p: p, handles: []migrateFunc{func(*player.Player) { ran = true }}})
+	r.post(backgroundWithPlayer(p, func(*player.Player) error { ran = true; return nil }))
 	phase.Set(phase.Stopping)
-	sweep()
-	r := Shutdown.report.Load()
-	if !ran || r == nil || r.Released != 1 || Shutdown.occupied.Load() != 0 {
-		t.Fatalf("未收到停止事件也应先排空再保存,报告 %+v", r)
+	r.stop()
+	if ran || r.queue != nil || Shutdown.Status() != ShutdownStatusNone {
+		t.Fatalf("执行池退出不应执行积压任务或发起保存,状态 %v", Shutdown.Status())
+	}
+	if _, ok := manage.Load(p.Key()); !ok {
+		t.Fatal("执行池退出不应释放玩家")
+	}
+	if err := Shutdown.OnStopping(); err != nil || Shutdown.Status() != ShutdownStatusSuccess {
+		t.Fatalf("停服事件应发起保存并等待完成，状态 %v，错误 %v", Shutdown.Status(), err)
+	}
+	if _, ok := manage.Load(p.Key()); ok {
+		t.Fatal("Flush 应释放玩家")
 	}
 }
 
-// TestStopRejectsNewAccess 停止后的各种访问入口一律拒绝,且不留占用。
+func TestStoppingWaitsForActiveFlush(t *testing.T) {
+	shutdownReset(t)
+	manage = nil
+	withFlushClock(t, func(t *testing.T) {
+		release := make(chan struct{})
+		Shutdown.Go(func(context.Context) { <-release })
+		ch, ok := Shutdown.Flush()
+		if !ok {
+			t.Fatal("应能发起保存")
+		}
+		stopped := make(chan error, 1)
+		go func() { stopped <- Shutdown.OnStopping() }()
+		synctest.Wait()
+		if len(stopped) != 0 {
+			t.Error("停服事件没有等待已发起的 Flush")
+		}
+		close(release)
+		if err := <-stopped; err != nil || Shutdown.Status() != ShutdownStatusSuccess {
+			t.Fatalf("保存完成后应结束等待，状态 %v，错误 %v", Shutdown.Status(), err)
+		}
+		<-ch
+	})
+}
+
+// 只在子进程中调用 Force，确认系统停服等待重试时也能立即强退。
+func TestForceExitsImmediately(t *testing.T) {
+	if os.Getenv("YYDS_TEST_FORCE_EXIT") == "1" {
+		scc.CGO(func(context.Context) { select {} })
+		Shutdown.Occupied.Add()
+		Options.FlushTimeout = 20 * time.Millisecond
+		Options.FlushRetryInterval = time.Minute
+		phase.Set(phase.Stopping)
+		go Shutdown.OnStopping()
+		// 父进程负责超时。子进程测试失败同样返回 1，不能当作 Force 成功。
+		for Shutdown.Status() != ShutdownStatusFailed {
+			time.Sleep(time.Millisecond)
+		}
+		Shutdown.Force()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestForceExitsImmediately$")
+	cmd.Env = append(os.Environ(), "YYDS_TEST_FORCE_EXIT=1")
+	out, err := cmd.CombinedOutput()
+	if e, ok := err.(*exec.ExitError); !ok || e.ExitCode() != 1 || ctx.Err() != nil {
+		t.Fatalf("Force 应直接以退出码 1 结束子进程，实得 %v，等待错误 %v，输出 %s", err, ctx.Err(), out)
+	}
+}
+
+// TestStopRejectsNewAccess 停止后的各种访问入口一律拒绝。
 func TestStopRejectsNewAccess(t *testing.T) {
 	shutdownReset(t)
 	phase.Set(phase.Stopping)
@@ -347,165 +357,10 @@ func TestStopRejectsNewAccess(t *testing.T) {
 			t.Fatalf("停止后应拒绝访问，实得 %v", err)
 		}
 	}
-	if _, err := Locker([]string{uid}, nil, nil); err != errors.ErrServerClosed || Shutdown.occupied.Load() != 0 {
-		t.Fatalf("批量锁拒绝后占用应为零，实得 %v, %d", err, Shutdown.occupied.Load())
-	}
 	old := playersMemory.Swap(123)
 	defer playersMemory.Store(old)
-	worker()
-	if playersMemory.Load() != 123 || Shutdown.occupied.Load() != 0 {
+	Recycling.scan()
+	if playersMemory.Load() != 123 {
 		t.Fatal("停止后不应扫描玩家")
-	}
-}
-
-// TestStartTimeoutBeforeCancel 等在途归还有上限:超时后首轮保存带着占用让位,最终事件是
-// RetryBusy;取消信号能发出去,余下的由退出前的 sweep 补存。
-func TestStartTimeoutBeforeCancel(t *testing.T) {
-	shutdownReset(t)
-	old := Options.FlushTimeout
-	Options.FlushTimeout = time.Millisecond
-	defer func() { Options.FlushTimeout = old }()
-	phase.Set(phase.Started)
-	uid := testUid(86)
-	entered, cancel := make(chan struct{}), make(chan struct{})
-	finished := make(chan error, 1)
-	go func() {
-		finished <- Load(uid, true, func(*player.Player) error {
-			close(entered)
-			<-cancel
-			return nil
-		})
-	}()
-	select {
-	case <-entered:
-	case err := <-finished:
-		t.Fatalf("加载未进入回调 %v", err)
-	}
-	phase.Set(phase.Stopping)
-	type result struct {
-		events []RetryEvent
-		ok     bool
-	}
-	resultc := make(chan result, 1)
-	go func() {
-		events, ok := flush()
-		resultc <- result{events, ok}
-	}()
-	var res result
-	select {
-	case res = <-resultc:
-		close(cancel)
-	case <-time.After(2 * time.Second):
-		close(cancel)
-		<-finished
-		<-resultc
-		t.Fatal("超时后不能等持锁请求归还，否则无法发出取消信号")
-	}
-	if err := <-finished; err != nil {
-		t.Fatal(err)
-	}
-	if !res.ok {
-		t.Fatal("首个调用者应拿到关服权限")
-	}
-	e := last(t, res.events)
-	r := e.Report
-	if e.State != RetryBusy || e.Round != 0 || !errors.Is(e.Error, ErrInFlight) || r.Occupied != 1 ||
-		r.Remaining != 1 || r.Released != 0 || len(r.Failed) != 1 ||
-		r.Failed[0].Uid != uid || !strings.Contains(r.Failed[0].Reason, "None") {
-		t.Fatalf("超时报告错误 最终事件 %+v 报告 %+v", e, r)
-	}
-
-	sweep()
-	if _, ok := manage.Load(uid); ok || Shutdown.occupied.Load() != 0 {
-		t.Fatal("残扫必须补存超时期间的玩家")
-	}
-	// Stopping 段允许只读采样(F9:准备核对循环的数据源);首次报告缺失才是"不可核对"
-	if _, ok := CheckShutdown(0); !ok {
-		t.Fatal("已有首次报告时 Stopping 阶段应可采样核对结果")
-	}
-	phase.Set(phase.Stopped)
-	final, ok := CheckShutdown(2)
-	if !ok || final.Flush != r || final.Flush.Remaining != 1 || final.Remaining != 0 ||
-		final.Occupied != 0 || final.Unresolved != 2 || final.ResidualQueues != 0 {
-		t.Fatalf("残扫后核对结果错误 %+v", final)
-	}
-}
-
-// TestCheckShutdownStillLocked ...
-func TestCheckShutdownStillLocked(t *testing.T) {
-	shutdownReset(t)
-	phase.Set(phase.Stopped)
-	if _, ok := CheckShutdown(0); ok {
-		t.Fatal("缺少首次报告时不能核对")
-	}
-	phase.Set(phase.Stopping)
-	p := player.New(testUid(89), false)
-	atomic.StoreInt32(&p.Status, player.StatusLocked)
-	manage.Store(p.Key(), p)
-	events, ok := flush()
-	if !ok {
-		t.Fatal("首个调用者应拿到关服权限")
-	}
-	first := last(t, events).Report
-	// 在第一次快照之外又出现的对象也必须计入最终核对。
-	tail := player.New(testUid(90), false)
-	atomic.StoreInt32(&tail.Status, player.StatusLocked)
-	manage.Store(tail.Key(), tail)
-	sweep()
-	phase.Set(phase.Stopped)
-	r, ok := CheckShutdown(0)
-	if !ok || first.Locked != 1 || len(first.Failed) != 1 || first.Failed[0].Uid != p.Uid() ||
-		r.Remaining != 2 || r.Locked != 2 || len(r.Failed) != 2 {
-		t.Fatalf("首轮保存 %+v，残扫后 %+v", first, r)
-	}
-	want := map[string]bool{p.Uid(): true, tail.Uid(): true}
-	for _, f := range r.Failed {
-		if !want[f.Uid] || !strings.Contains(f.Reason, "Locked") {
-			t.Fatalf("未释放明细错误 %+v", f)
-		}
-		delete(want, f.Uid)
-	}
-}
-
-// TestQueuedBatchIsOccupied 已排队的批量锁请求也必须登记占用(保存等的是完整区间)。
-func TestQueuedBatchIsOccupied(t *testing.T) {
-	shutdownReset(t)
-	phase.Set(phase.Started)
-	entered, resume := make(chan struct{}), make(chan struct{})
-	done := make(chan error, 2)
-	call := func(uid string, h player.LockerHandle) {
-		_, err := Locker([]string{uid}, nil, h)
-		done <- err
-	}
-	go call(testUid(87), func(player.Locker, any) (any, error) {
-		close(entered)
-		<-resume
-		return nil, nil
-	})
-	select {
-	case <-entered:
-	case err := <-done:
-		t.Fatalf("首批未执行 %v", err)
-	}
-	go call(testUid(88), func(player.Locker, any) (any, error) { return nil, nil })
-	timeout := time.After(2 * time.Second)
-	for Shutdown.occupied.Load() != 2 {
-		select {
-		case <-timeout:
-			close(resume)
-			<-done
-			<-done
-			t.Fatal("已排队的请求也必须登记")
-		case <-time.After(time.Millisecond):
-		}
-	}
-	close(resume)
-	for i := 0; i < 2; i++ {
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	}
-	if Shutdown.occupied.Load() != 0 {
-		t.Fatal("批量锁归还后计数未归零")
 	}
 }

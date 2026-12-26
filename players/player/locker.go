@@ -66,7 +66,7 @@ func (p *Player) Unlock() {
 	p.mutex.Unlock()
 }
 
-// TryLock 非阻塞加锁,拿到返回 true。停服强制收尾用:不等在途请求手里的锁
+// TryLock 非阻塞加锁，供批量锁可取消地等待。
 func (p *Player) TryLock() bool {
 	return p.mutex.TryLock()
 }

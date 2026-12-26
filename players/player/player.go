@@ -56,6 +56,8 @@ func New(uid string, test bool) *Player {
 //	Uid / Key                 创建后不再变
 //	Status 相关: Denied / Connected / Terminate
 //	心跳:       Heartbeat / KeepAlive
+//	释放失败次数: ReleaseTimes.Load
+//	收件箱:     Inbox.Pending
 //	锁本身:     Lock / Unlock
 //
 // 例外:对象尚未进入 Manage(其他协程拿不到指针)时不必加锁,预加载
@@ -74,10 +76,12 @@ type Player struct {
 	Times     *Times              //时间控制器
 	Condition *condition.Verifier //全局条件验证器
 	Emitter   *emitter.Emitter    //全局事件（业务）
-	Inbox     *inbox.Inbox        //系统事件收件箱（见 players/inbox）
+	Inbox     inbox.Inbox         // 系统事件收件箱
 	Message   *Message            //最后一次发包的 MESSAGE
 	Gateway   uint64              //网关地址
 	Address   string              //客户端地址(ip)
+
+	ReleaseTimes atomic.Int32 // 玩家锁内累计释放失败次数，登录成功清零，daemon 在锁外读取
 }
 
 func (p *Player) createComponents() {
@@ -87,7 +91,7 @@ func (p *Player) createComponents() {
 	p.Times = &Times{p: p}
 	p.Condition = condition.New(p.Updater)
 	p.Emitter = emitter.New(p.Updater)
-	p.Inbox = inbox.New(p.Updater)
+	p.Inbox.Init(p.Updater)
 }
 
 // Send 推送消息
@@ -244,9 +248,8 @@ func (p *Player) Unload() error {
 	p.Updater = nil
 	p.Pending = Pending{}
 	p.Emitter = nil
-	p.Inbox = nil
-	//组件与 Updater 一起丢:createComponents 以 Times 判「已建」,不清的话对象万一被复用重新 Loading,
-	//Condition / Emitter / Inbox 不会重建,之后一 Emit 就 nil panic
+	p.Inbox.Clear()
+	// createComponents 以 Times 判断是否需要初始化组件。
 	p.Times = nil
 	p.Condition = nil
 	return nil

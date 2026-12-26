@@ -1,28 +1,36 @@
 package yyds
 
 import (
-	"github.com/hwcer/yyds/context"
+	"context"
+	"time"
+
+	_ "github.com/hwcer/yyds/context" // 注册默认游戏 RPC 服务
 	"github.com/hwcer/yyds/players"
 )
 
-// Shutdown 停服运维统一收口(2026-12-24):本体是 players.Shutdown 的指针别名
-// (实现留在 players——深度耦合玩家容器、执行池与释放链;🔴必须指针,值拷贝会让
-// atomics 各持一份,闸门分家),就绪查询的计数在 context(handlerCaller 是唯一
-// 挂点)——root 同时看得见两边,接线在此完成,运维只看 yyds.Shutdown 这一处。
+// Shutdown 与 players.Shutdown 共享同一个实例，包括玩家数据操作计数和保存报告。
 //
-//	Flush()     拉闸+保存:自己的闸(closing,非 phase 维护),只处理数据不关进程
-//	Occupied()  就绪查询:请求入口在途数,归零即就绪
-//	Progress()  排空检查:首轮保存是否成功
-//	Close()     关闭服务器:自适应,跳过 Flush 直接 Close 也正确
-//	Force()     强制收尾:强退前的体面变体,带丢失名单
-//	Reset()     反悔:Flush 之后不想关服了,放闸再武装
+// 运维保存失败后可 Reset 再 Flush。系统停服时由 Module.Close 返回错误，等待下次关闭重试。
+// Success 后不可 Reset——后台脚本已关闭,服务器回不到运行态,只能 Close。
 //
+//	Flush()     拉闸+保存:状态离开 None 即关门,只处理数据不关进程
+//	Occupied.Get()  查询在途玩家数据操作数
+//	Progress()  排空检查:即 Status,success 即排空
+//	Close()     关闭服务器:只接受 Success
+//	Force()     立即以退出码 1 终止进程
+//	Reset()     失败后复位,允许再 Flush
+//
+// 业务后台脚本(结算巡检之类)**优先用 Shutdown.Go/Ticker 或包级 SGO/Ticker**:
+// Flush 开始时统一取消并等齐——不关心有多少、都是做什么的,等不齐算保存失败。
 // gomcp 侧六个工具一一对应(shutdown_flush/readiness/progress/close/force/reset)。
 var Shutdown = players.Shutdown
 
-func init() {
-	//Occupied 接线:players 不能反向 import context(环),计数读口以 func 字段
-	//注入(与 Unresolved 同款),由本包收口——players 侧 init 默认恒 0(没有请求
-	//入口的进程本就没有在途请求)
-	players.Shutdown.Occupied = context.Occupied
+// SGO 结算脚本快捷入口,见 Shutdown.Go
+func SGO(fn func(context.Context)) bool {
+	return Shutdown.Go(fn)
+}
+
+// Ticker 结算轮次脚本快捷入口,见 Shutdown.Ticker
+func Ticker(interval time.Duration, fn func(context.Context)) context.CancelFunc {
+	return Shutdown.Ticker(interval, fn)
 }

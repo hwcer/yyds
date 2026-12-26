@@ -61,8 +61,8 @@ func TestResetRejectsPlayerAccess(t *testing.T) {
 	other := testUid(92)
 	check := func(name string, err error, attempts int) {
 		t.Helper()
-		if err != b.err || called != 0 || b.calls != attempts || p.Error != nil || Shutdown.occupied.Load() != 0 {
-			t.Fatalf("%s 错误 %v，回调 %d 次，提交 %d 次，残留错误 %v，占用 %d", name, err, called, b.calls, p.Error, Shutdown.occupied.Load())
+		if err != b.err || called != 0 || b.calls != attempts || p.Error != nil {
+			t.Fatalf("%s 错误 %v，回调 %d 次，提交 %d 次，残留错误 %v", name, err, called, b.calls, p.Error)
 		}
 	}
 	check("Get", Get(uid, handle), 2)
@@ -97,16 +97,14 @@ func TestResetBlocksLazyPromotion(t *testing.T) {
 
 func TestResetRejectsRelease(t *testing.T) {
 	p, b := playerWithResidual(t, false)
-	p.Lock()
-	defer p.Unlock()
 	p.Status = player.StatusOffline
-	released(p)
-	if v, ok := manage.Load(p.Key()); !ok || v != p || p.Status != player.StatusOffline || p.Error != nil || b.calls != 2 {
+	flush(p)
+	if v, ok := manage.Load(p.Key()); !ok || v != p || p.Status != player.StatusOffline || p.Error != nil || b.calls != 2 || p.ReleaseTimes.Load() != 1 {
 		t.Fatal("重置失败应还原状态、保留玩家并跳过卸载")
 	}
 	b.err = nil
-	released(p)
-	if _, ok := manage.Load(p.Key()); ok || p.Updater != nil || b.calls != 3 {
+	flush(p)
+	if _, ok := manage.Load(p.Key()); ok || p.Updater != nil || b.calls != 3 || p.ReleaseTimes.Load() != 1 {
 		t.Fatal("恢复后应正常卸载")
 	}
 }

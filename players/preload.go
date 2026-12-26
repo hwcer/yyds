@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hwcer/cosgo/times"
 	"github.com/hwcer/cosmo"
 	"github.com/hwcer/logger"
 )
@@ -17,23 +16,19 @@ type preloadPlayerDecode struct {
 }
 
 // loading 初始加载用户到内存
-func loading() (err error) {
+func loading() error {
 	if Options.Preload == nil {
 		logger.Alert("未配置预加载接口(Options.Preload)用户预加载功能未启用")
-		return
+		return nil
 	}
 
 	var record int64
-	tx := Options.Preload.TX()
-
-	// 🔴 cosmo 新版 DB.Error 是 *values.Message，直接装 error 接口是 typed-nil
-	// （非 nil 接口包 nil 指针，err != nil 为真而 %v 打 <nil>），必须走 Err() 取真 error。
-	if e := tx.Err(); e != nil {
-		err = e
-		return
+	tx := Options.Preload.TX().Count(&record)
+	if err := tx.Err(); err != nil {
+		return err
 	}
 	if record == 0 {
-		return
+		return nil
 	}
 	if limit := Options.Preload.Limit(); limit > 0 && record > limit {
 		record = limit
@@ -53,16 +48,9 @@ func loading() (err error) {
 		return true
 	})
 	close(progress.c)
-	if e := tx.Err(); e != nil {
-		err = e
-	}
-	//🔴 必须无条件 Wait:done 的关闭原先只由 Printf 里「value >= total && len(c)==0」触发,
-	//而 Count 与 Range 是两次查询,期间有玩家被删就会出现 rows < record → value 永远到不了
-	//total → done 不关 → printer 协程不退 → **Start 永久挂死**。改为 workers(随 c 关闭退出)
-	//全部结束后由这里兜底关闭 done,计数不符只影响进度条显示,不影响启动。
+	// Count 和 Range 的结果可能不同，始终等已派发的加载任务结束。
 	progress.Wait()
-
-	return
+	return tx.Err()
 }
 
 func newProgress(total int64) *Progress {
@@ -79,7 +67,7 @@ func newProgress(total int64) *Progress {
 
 type Progress struct {
 	total int64
-	value int64
+	value atomic.Int64
 	block string
 	done  chan struct{}
 	once  sync.Once
@@ -104,19 +92,22 @@ func (this *Progress) loading() {
 }
 func (this *Progress) player(uid string) {
 	defer func() {
-		_ = recover()
+		if e := recover(); e != nil {
+			logger.Error("玩家预加载异常 uid=%s err=%v", uid, e)
+		}
 		this.Add(1)
 	}()
 	p := NewPlayer(uid, false)
-	if e := p.Loading(false); e == nil {
-		manage.Store(p.Key(), p)
-		p.KeepAlive(times.Now().Unix())
+	if err := p.Loading(false); err != nil {
+		logger.Alert("玩家预加载失败 uid=%s err=%v", uid, err)
+		return
 	}
+	p.KeepAlive(0)
+	manage.Store(p.Key(), p)
 }
 
 func (this *Progress) Wait() {
-	//printer 不计入 wg:它等 done 退出,而 done 要等 workers(wg)全部结束后才由这里关闭,
-	//算进同一个 WaitGroup 就是互相等待的死锁
+	// 进度条等 done 关闭后退出，不计入加载任务的 WaitGroup。
 	go func() {
 		t := time.NewTicker(time.Millisecond * 100)
 		defer t.Stop()
@@ -130,25 +121,24 @@ func (this *Progress) Wait() {
 		}
 	}()
 	this.wg.Wait()
-	//workers 已全部退出(通道关闭),无论计数是否对得上都收掉 printer,见 loading 里的说明
 	this.once.Do(func() { close(this.done) })
 }
 
 func (this *Progress) Add(v int64) {
-	atomic.AddInt64(&this.value, v)
+	this.value.Add(v)
 }
 
 func (this *Progress) Printf() {
 	s, n := this.createProgressString()
 	fmt.Printf("\r[%-50s] %d%%", s, n)
-	if this.value >= this.total && len(this.c) == 0 {
+	if this.value.Load() >= this.total && len(this.c) == 0 {
 		fmt.Println()
 		this.once.Do(func() { close(this.done) })
 	}
 }
 
 func (this *Progress) createProgressString() (string, int32) {
-	percent := float64(this.value) / float64(this.total)
+	percent := float64(this.value.Load()) / float64(this.total)
 	if percent > 1 {
 		percent = 1
 	}

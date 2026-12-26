@@ -1,8 +1,14 @@
 package players
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/hwcer/cosgo/await"
+	"github.com/hwcer/cosgo/phase"
+	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/cosgo/uuid"
 	"github.com/hwcer/updater"
 	"github.com/hwcer/yyds/errors"
@@ -30,7 +36,7 @@ func (nopBulk) Submit() error           { return nil }
 func (nopBulk) String() string          { return "nop" }
 
 func init() {
-	newManage() //初始化批量锁队列与管理器
+	newManage() //初始化玩家管理器
 	//updater.Loading 首载要求配了 BulkWrite(开服自检),懒加载也不例外
 	updater.Config.BulkWrite = func(*updater.Updater) updater.BulkWrite { return nopBulk{} }
 }
@@ -166,5 +172,166 @@ func TestLockerReleasesLock(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("第 %d 次批量锁失败:%v", i+1, err)
 		}
+	}
+}
+
+// 让批量锁和全局 SCC 取消信号使用虚拟时钟，测试无需真实等待 5 秒。
+func withBatchClock(t *testing.T, test func(*testing.T)) {
+	t.Helper()
+	shutdownReset(t)
+	newManage()
+	withFlushClock(t, func(t *testing.T) {
+		oldLock, oldSCC := batchLock, scc.Default
+		batchLock = make(chan struct{}, 1)
+		scc.Default = scc.New(context.Background())
+		defer func() {
+			scc.Cancel()
+			batchLock, scc.Default = oldLock, oldSCC
+		}()
+		test(t)
+	})
+}
+
+func TestBatchTimeoutOnlyWhileQueued(t *testing.T) {
+	withBatchClock(t, func(t *testing.T) {
+		start := time.Now()
+		_, err := Locker(nil, nil, func(player.Locker, any) (any, error) {
+			_, err := Locker(nil, nil, func(player.Locker, any) (any, error) {
+				t.Error("前一批未结束时不能开始下一批")
+				return nil, nil
+			}, func() { t.Error("排队超时不能执行 done") })
+			if err != await.ErrTimeout || time.Since(start) != 5*time.Second {
+				t.Errorf("排队超时错误 %v，耗时 %v", err, time.Since(start))
+			}
+			time.Sleep(time.Second)
+			return nil, nil
+		})
+		if err != nil || time.Since(start) != 6*time.Second {
+			t.Fatalf("已经执行的批次不应超时，错误 %v", err)
+		}
+	})
+}
+
+func TestBatchCancelReleasesPartialLocks(t *testing.T) {
+	withBatchClock(t, func(t *testing.T) {
+		busy := player.New(testUid(71), false)
+		busy.Lock()
+		defer busy.Unlock()
+		manage.Store(busy.Key(), busy)
+		result := make(chan error, 2)
+		run := func(uids []string) {
+			_, err := Locker(uids, nil, func(player.Locker, any) (any, error) {
+				t.Error("取消的批次不应执行业务")
+				return nil, nil
+			}, func() { t.Error("取消的批次不应执行 done") })
+			result <- err
+		}
+		uid := testUid(72)
+		go run([]string{uid, busy.Uid()})
+		synctest.Wait()
+		first, ok := manage.Load(uid)
+		if !ok || first.TryLock() {
+			t.Fatal("第一批应已锁住第一个玩家")
+		}
+		go run(nil)
+		synctest.Wait()
+		start := time.Now()
+		scc.Cancel()
+		for range 2 {
+			if err := <-result; err != errors.ErrServerClosed {
+				t.Fatalf("排队和等锁都应返回关服错误，实得 %v", err)
+			}
+		}
+		if time.Since(start) != 0 || len(batchLock) != 0 || !first.TryLock() {
+			t.Fatal("取消应立即归还批量锁和已取得的玩家锁")
+		}
+		first.Unlock()
+	})
+}
+
+func TestBatchFlushWaitsForAdmittedTasks(t *testing.T) {
+	withBatchClock(t, func(t *testing.T) {
+		busy := player.New(testUid(73), false)
+		manage.Store(busy.Key(), busy)
+		busy.Lock()
+		ran := 0
+		for _, uid := range []string{busy.Uid(), testUid(74)} {
+			Shutdown.Go(func(context.Context) {
+				_, err := Locker([]string{uid}, nil, func(player.Locker, any) (any, error) {
+					ran++
+					return nil, nil
+				})
+				if err != nil {
+					t.Errorf("已准入任务失败 %v", err)
+				}
+			})
+			synctest.Wait()
+		}
+		ch, _ := Shutdown.Flush()
+		synctest.Wait()
+		busy.Unlock()
+		<-ch
+		if ran != 2 || Shutdown.Status() != ShutdownStatusSuccess || Shutdown.Report().Released != 2 {
+			t.Fatalf("Flush 应等已准入的批次完成再保存，已执行 %d，报告 %+v", ran, Shutdown.Report())
+		}
+	})
+}
+
+// 批次已通过准入，但仍在等批量锁，目标玩家尚未进入管理器。
+func TestStoppingWaitsForQueuedRequest(t *testing.T) {
+	withBatchClock(t, func(t *testing.T) {
+		phase.Set(phase.Started)
+		uid := testUid(76)
+		batchLock <- struct{}{}
+		go func() {
+			_, err := Locker([]string{uid}, nil, func(player.Locker, any) (any, error) {
+				return nil, nil
+			})
+			if err != nil {
+				t.Errorf("已准入的请求应完成批量操作，实得 %v", err)
+			}
+		}()
+		synctest.Wait()
+		phase.Set(phase.Stopping)
+		stopped := make(chan error, 1)
+		go func() { stopped <- Shutdown.OnStopping() }()
+		synctest.Wait()
+		if Shutdown.Occupied.Get() != 1 || Shutdown.Report() != nil || len(stopped) != 0 {
+			t.Error("请求排队期间不应开始保存或结束停服等待")
+		}
+		<-batchLock
+		if err := <-stopped; err != nil || Shutdown.Occupied.Get() != 0 || Shutdown.Status() != ShutdownStatusSuccess {
+			t.Fatalf("请求收尾后应保存成功，状态 %v，错误 %v", Shutdown.Status(), err)
+		}
+		if rep := Shutdown.Report(); rep == nil || rep.Released != 1 {
+			t.Fatalf("应保存排队请求创建的玩家，实得 %+v", rep)
+		}
+		if _, ok := manage.Load(uid); ok {
+			t.Fatal("关机完成后玩家仍在管理器中")
+		}
+	})
+}
+
+func TestBatchPanicRestoresLocks(t *testing.T) {
+	reset(t)
+	newManage()
+	uid := testUid(75)
+	done := false
+	_, err := Locker([]string{uid, uid}, nil, func(player.Locker, any) (any, error) {
+		panic("batch panic")
+	}, func() {
+		if Shutdown.Occupied.Get() != 1 {
+			t.Error("批次应计数到 done 回调结束")
+		}
+		p, ok := manage.Load(uid)
+		if !ok || !p.TryLock() {
+			t.Error("done 前必须归还玩家锁")
+			return
+		}
+		p.Unlock()
+		done = true
+	})
+	if err == nil || !done || len(batchLock) != 0 || Shutdown.Occupied.Get() != 0 {
+		t.Fatalf("panic 后应返回错误并完成清理，错误 %v，done=%v", err, done)
 	}
 }

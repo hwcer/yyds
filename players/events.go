@@ -31,24 +31,18 @@ func On(t updater.EventType, handle updater.EventFunc) {
 	updater.RegisterGlobalEvent(t, handle)
 }
 
-// Emit 触发全局系统事件：同步监听（On）立即执行；有异步监听（Inbox 注册）的事件
-// 当场**无脑缓存**进收件箱（载荷只随异步缓存走，同步 EventFunc 无参），由 players
-// daemon 心跳经执行池处理（见 players/inbox）。
-//
-// 🔴 调用方须持有玩家锁：同步路径读写 Updater 实例事件表、缓存路径写 Updater.Cache，
-// 不持锁调用与请求协程构成数据竞争（框架内发射点 Connected/disconnect/offline 与
-// 业务请求路径均天然持锁）。
+// Emit 在玩家锁内触发系统事件。同步监听立即执行，异步事件和载荷进入玩家收件箱，
+// 由 daemon 在后续心跳投递给执行池。
 func Emit(p *player.Player, t updater.EventType, args ...int64) {
-	if p.Updater != nil {
-		p.Updater.Emit(t)
+	if p.Updater == nil {
+		return
 	}
-	if p.Inbox != nil {
-		p.Inbox.Emit(t, args)
-	}
+	p.Updater.Emit(t)
+	p.Inbox.Emit(t, args)
 }
 
 // Inbox 注册异步（收件箱）系统事件监听，等同 inbox.On——事件注册入口统一在本包
-//（On 同步 / Inbox 异步），实现于 players/inbox 子包。
+// （On 同步 / Inbox 异步），实现于 players/inbox 子包。
 func Inbox(t updater.EventType, handle inbox.Func) {
 	inbox.On(t, handle)
 }

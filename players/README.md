@@ -12,7 +12,7 @@
 | 并发度 | 真并发，吃满多核；业务跑在调用方（rpcx 的请求）协程上 |
 | 取得一个玩家 | 拿他那把锁 |
 | 取得权限之后能改谁 | **只能改锁住的那几个** |
-| 跨玩家操作 | `context.Mutex().Lock/Async` 成批取锁，全服排一条 `await` 队列防 ABBA |
+| 跨玩家操作 | `context.Mutex().Lock/Async` 在调用方协程成批取锁，全服通过容量为 1 的 channel 串行执行，防止 ABBA |
 
 锁就直接内嵌在 `Player` 上（`Player.mutex`），没有中间抽象层 —— 曾经有过一个
 `player.Syncer` 接口和一个 `players/locker` 子包用来切换并发实现，随 actor 一起移除了。
@@ -70,6 +70,31 @@ Go 在 send 时把值直接交给队首等待者，后到的抢不走；零额�
 批量锁中任一玩家未通过，整批跳过业务和收尾回调。跨玩家操作重新锁回自己时也检查 `Reset`，
 失败后调用方应立即返回错误。异步收件箱会保留待处理事件，回收失败的玩家保留原状态，等待下一轮处理。
 
+### 后台玩家请求
+
+`players.Background(uid, works ...player.Handle)` 创建一批工作。持有方可以多次调用 `Handle` 追加回调，
+最后调用 `Submit()` 同步执行，或调用 `Async()` 非阻塞投递。收集期间不加载玩家、不占用玩家锁，放弃整批工作无需清理。
+
+```go
+bs := players.Background(uid, settle)
+bs.Handle(refresh, notify)
+err := bs.Submit()
+```
+
+每个回调签名为 `func(*player.Player) error`。两种方式使用同一套加载和请求流程，
+顺序为 `Lock → 按需加载 → Reset → settle → refresh → notify → Submit → Release → Unlock`。
+玩家不在内存时整档加载，已有懒加载实例时就地转正。离线玩家保持离线，不触发登录事件，不增加在线人数。
+框架归还提交产生的 Operator，不发客户端回包。调用 `Submit` 时不能已持有该玩家锁。
+
+同一对象由持有方顺序使用。每批回调按追加顺序执行，独立批次之间不保证先后顺序。
+
+- `Submit() error` 取走当前批次，在调用协程执行并返回结果。空批次返回 nil。
+- `Async() bool` 成功入队返回 true，执行失败写日志。空批次、UID 无效、服务不可用或队列已满时返回 false，原批次保留，可稍后重试或同步提交。
+
+回调返回错误、设置 `p.Error` 或发生 panic 时，框架停止后续回调，跳过提交并清理请求。已开始执行的批次不会自动重放，已产生的内存改动和外部副作用不会自动回滚。
+
+普通业务在排队或等锁前按 UID 登记并计入 `Shutdown.Occupied`，直到请求结束。常规回收在扫描、取得玩家锁后和卸载前检查登记。有业务待执行时保留原实例。若业务到达时旧实例已开始卸载，取锁后确认其已移出管理器才重新查找。后台访问只刷新未上线和离线玩家的缓存时间，不延长在线心跳或掉线宽限期。
+
 ### 批量取得多个玩家
 
 `context.Mutex().Lock/Async` 兼容离线操作：回调里**每个玩家都有 Updater**（已 Reset）。
@@ -114,9 +139,9 @@ StatusNone(0) → StatusConnected(2) → StatusDisconnect(3) → StatusOffline(4
 
 ### 守护协程
 
-`daemon` 协程随 `Start()` 启动，每 `Heartbeat`（默认 5s）执行一次 `worker` 扫描，负责检测玩家状态变化和内存回收。定时器会扣除 `worker` 自身耗时，使扫描周期稳定在 `Heartbeat` 而非 `Heartbeat + worker 耗时`。进入 `Stopping` 后不再扫描，保存流程见下文。
+随 `Start()` 启动的 `daemon` 每隔 `Heartbeat`（默认 5s）调用 `Recycling.scan()`，定时器扣除本轮扫描耗时。停服开始后不再扫描。
 
-`worker` 分两段：**先快照、后投递**。`ps.Range` 内只做状态判定并把待迁移玩家收进切片；Range 返回、`Manage` 读锁释放之后，再把 `disconnect` / `offline` / `released` 投给状态迁移执行池（见下方「状态迁移执行池」），daemon 自己只留一个不抢锁的 `recycling`。
+`Manage.Range` 在读锁内复制玩家列表，释放读锁后遍历快照。`Recycling` 根据快照计算回收额度，生成心跳、信箱和回收任务，交给 `Background` 异步调度。
 
 分两段的原因：这些迁移要抢玩家锁并触发业务事件（可能再抢其他全局锁），在持有 `Manage` 读锁时等细粒度锁，会把需要 `Manage` 写锁的登录路径整体挡住，批量掉线时形成全局停顿。快照与投递之间状态变了不要紧——这几个函数内部都用 CAS 二次校验，会安全跳过。
 
@@ -135,7 +160,7 @@ Connected ──(ConnectedTime 120s 无心跳)──→ Disconnect    触发 Eve
                                        (OfflineTime 60s)
                                               │
                                               ↓
-                                        Recycling Map     等待内存回收
+                                        首次回收候选       每轮扫描重新收集
                                               │
                                          (内存压力触发)
                                               │
@@ -143,13 +168,13 @@ Connected ──(ConnectedTime 120s 无心跳)──→ Disconnect    触发 Eve
                                      Released → Unload    释放资源，从内存移除
 ```
 
-每次状态转换都会重置心跳时间（`KeepAlive`），下一阶段的计时从零开始。从最后一次心跳到进入回收站，最少需要 **300 秒（5 分钟）**。
+断线和离线都会重置心跳时间（`KeepAlive`），下一阶段的计时从零开始。按默认配置，从最后一次心跳到满足首次回收条件，最少需要 **300 秒（5 分钟）**。
 
 在此期间玩家随时可以重新连接，状态会跳回 `Connected`。
 
 ### 强制下线（Terminate）
 
-`players.Terminate(p)` 把玩家迁入 `StatusTerminated`，这是**拒绝态**——`player.Denied` 会把它和 `StatusLocked` / `StatusReleased` 一起判为拒绝访问，接入层据此拒绝该玩家的一切请求，`Connected()` 也不再让他上线。欠着的 `EventDisconnect` / `EventOffline` 当场按原状态补发（`Connected` 欠两个、`Disconnect` 只欠 `Offline`、`None` / `Offline` 不欠），`worker` 下一个 tick 直接 `released`，**不走 `Disconnect` / `Offline` 的宽限期**。
+`players.Terminate(p)` 把玩家迁入 `StatusTerminated`，这是**拒绝态**——`player.Denied` 会把它和 `StatusLocked` / `StatusReleased` 一起判为拒绝访问，接入层据此拒绝该玩家的一切请求，`Connected()` 也不再让他上线。欠着的 `EventDisconnect` / `EventOffline` 当场按原状态补发（`Connected` 欠两个、`Disconnect` 只欠 `Offline`、`None` / `Offline` 不欠），`Recycling` 下一轮扫描 直接 `released`，**不走 `Disconnect` / `Offline` 的宽限期**。
 
 ```text
 任意可上线状态(None/Connected/Disconnect/Offline) ──Terminate──→ Terminated ──(下一个 tick)──→ Released
@@ -159,148 +184,130 @@ Connected ──(ConnectedTime 120s 无心跳)──→ Disconnect    触发 Eve
 
 - **必须用状态，不能只改心跳**。接入层在任何判断之前就会 `KeepAlive` 刷新心跳，只改心跳的话玩家发一个包就把踢人无声撤销了。
 - **必须覆盖所有可上线状态**，不能只踢 `Connected`。`Connected()` 允许从 `None` / `Disconnect` / `Offline` 复活，掉线但仍在内存里的玩家会顶回来。
-- **调用方必须持有玩家锁**，与 `player.Send` 同一契约——补发事件要碰 `Updater`。业务层操作 `c.Player` 时天然满足；踢别人套一层 `Get(uid, func(p){ Terminate(p); return nil })`。不要改成调 `disconnect()`，它内部还会 `p.Lock()` 一次，mutex 不可重入。
+- **调用方必须持有玩家锁**，补发事件需要访问 `Updater`。业务层操作 `c.Player` 时已持锁，踢其他玩家可通过 `Get(uid, func(p){ Terminate(p); return nil })` 执行。锁不可重入，持锁期间不要再对同一玩家调用 `Get`、`Load` 或 `Background(uid).Submit()`。
 
 `Terminate` 只终结当前会话，释放完成后重新登录是允许的。永久封禁要靠业务侧的落库标记（如 `role.ban`）在登录路径上拦。
 
 ### StatusNone 特殊处理
 
-`StatusNone` 是从未上线的玩家（启动预加载或异步读取到内存），不走 `disconnect → offline` 流程，不触发任何事件。心跳超时后由 `recycling()` 直接将状态设为 `StatusOffline` 并加入回收站。
+`StatusNone` 是从未上线的玩家（启动预加载或异步读取到内存）。超过 `OfflineTime` 后，daemon 只将其纳入首次回收候选。回收任务取得玩家锁并复查通过后，才将其转为 `StatusOffline`，跳过掉线和离线事件。
 
 ### 内存回收策略
 
-回收站中的玩家不会立即被销毁，而是根据内存压力按需释放：
+daemon 每轮从玩家快照中独立收集工作和回收候选。选中回收的玩家在同一批工作末尾附加卸载。`Background` 按玩家实例去重，同一实例在排队、等锁和执行期间最多有一个扫描任务。
 
-```
-触发条件: 缓存总数 >= MemoryPlayer(2000) + MemoryRelease(100)
-释放顺序: 按心跳时间升序，优先释放最久未活跃的玩家
-释放目标: 将缓存总数降至 MemoryPlayer 以下
-分批释放: 每个 tick 释放一批 ReleaseBatch(100) 个，没轮到的顺延到下个 tick
-```
+普通业务占用或回收名额不足时，心跳和信箱仍可执行。排队期间回收条件失效，持锁复查时只取消卸载，仍有效的工作继续执行。普通工作不消耗 `ReleaseBatch`，也不改变释放失败次数。待重试玩家即使本轮只执行普通工作，也继续预留回收名额。
 
-两个旋钮各管一件事：`MemoryRelease` 是**触发余量**（超出 100 才开始清理，留这段是为了避免在阈值上反复横跳），`ReleaseBatch` 是**一批的大小**（每个 tick 清 100 个）。
+| 分组 | 调度条件 |
+|---|---|
+| 首次回收 | 离线时间已满足 `OfflineTime`，缓存总量达到 `MemoryPlayer + MemoryRelease`，按剩余名额安排 |
+| 失败重试 | 离线玩家的 `ReleaseTimes` 大于零，缓存降到阈值以下也继续重试 |
 
-分批是因为每个脏玩家一次 BulkWrite——一次退潮把上千个的落库同时压给数据库不是好主意，状态迁移执行池的队列也吃不下。⚠ `ReleaseBatch` 的零值是致命的（一个都放不掉，内存只涨不跌），`Start` 里有兜底。一批放满了仍有积压时会打一条 `logger.Trace`，避免从监控指标上看像是「清不动」。
+首次回收名额从快照总数减去 `MemoryPlayer`，再扣除快照中已登记回收的玩家、本轮新投递的被踢玩家、已释放的快照项和待重试玩家，最低为零。仍有失败重试时会为它们预留名额，即使本轮批次无法全部投递。
 
-释放时先取玩家锁，再将 `StatusOffline` 或 `StatusTerminated` 通过 CAS 改为 `StatusReleased`。
-锁内完成 Reset、Unload 和管理器删除，失败还原原状态。管理器 Range 在读锁下复制指针，解锁后才执行回调，
-所以取玩家锁时不持有管理器读锁。已拿到旧指针的调用方取得玩家锁后必须先检查拒绝态。
+两组交替使用每轮的 `ReleaseBatch` 个名额，默认 100。某组候选不足时，剩余名额给另一组。
+只有一个名额时，两组跨轮交替。被踢的玩家优先释放，不占这批名额。会话到期时优先处理到期事件。
 
-### 状态迁移执行池
+各组按扫描时的心跳时间、玩家键升序排列，从上次成功投递的位置之后开始，走到末尾再从头继续。
+后台任务先登记再入队。队列满时撤销该任务的登记，停止本轮投递，不推进游标。
+执行池在任务结束时移除登记，包括条件失效、停服跳过和执行失败。
+
+后台回收和停服保存共用玩家的 `ReleaseTimes`，只累计释放失败次数。持锁复查通过后，若请求处理或卸载失败、发生 panic，或因信箱仍有事件推迟释放，本轮加一。
+成功卸载、主动给业务让路、条件失效和普通心跳都不改变计数。`Connected` 成功后清零，包括登录、重连和顶号。
+每次释放都执行完整的请求周期。已推进到离线状态的玩家不会重复触发断线和离线事件。
+满足释放条件后，将 `StatusOffline` 或 `StatusTerminated` 通过 CAS 改为 `StatusReleased`，
+执行 `Unload` 并移出管理器。卸载失败会恢复卸载前的状态。
+管理器 Range 在读锁下复制指针，解锁后才执行回调。已拿到旧指针的调用方取得玩家锁后必须先检查拒绝态。
+
+### 后台执行池
 
 `daemon` 是**单协程**，而三种迁移都要抢玩家锁、都可能很慢（`disconnect`/`offline` 要触发业务
 的下线事件，`released` 还要在锁内做一次 BulkWrite 落库）。串行跑的话，一次退潮 N 个玩家就是
 N 次「等锁 + DB 往返」首尾相接，**扫描周期直接被最慢的那个玩家决定**。
 
-所以 daemon 只负责判断"谁该迁移到哪个状态"，迁移动作本身投给执行池（`migrate.go`）。
+普通异步业务和扫描任务共用 `background_pool.go` 的执行池。只有扫描任务按玩家实例去重。
 三条性质让这件事安全，缺一条都不能这么改：
 
 | | |
 |---|---|
-| CAS 守卫 | 三个迁移函数第一件事都是 CAS 翻状态，重复投递是空操作 |
+| 状态检查 | 执行池持锁后复查心跳、会话截止时间和玩家状态，跳过失效的迁移 |
 | 互不相干 | 玩家之间独立，谁先谁后不影响结果 |
-| 可重试 | 没投出去、或执行失败的，状态不变，下一个 tick 会重新收集到 |
+| 可重试 | 队列满时保留状态，下一个 tick 按当前条件重新收集 |
 
-**投递非阻塞**（`select + default`）——阻塞就违背了整件事的目的。队列满时放弃本轮投递，
-并打一条 `Trace`；持续出现说明数据库慢或 `MigrateWorker` 该调大了。
+**daemon 非阻塞投递**。后台执行池和停服执行池分别调度绑定玩家实例的 `background`，由它调用一次 `p.Lock()`，
+在同一把锁内完成条件复查、`Reset`、工作回调、`Submit`、`Release` 和可选的卸载。
+等锁期间会占用一个执行协程。取锁后若已开始停服，扫描任务直接跳过，由停服执行池负责保存。
 
-`recycling` 是唯一留在 daemon 协程里的迁移：它只往回收站那张 daemon 私有的表里记一笔，
-不抢任何玩家锁、也不碰 `Updater`，投出去反而要给那张表加锁。
+`Inbox` 是玩家的固定值字段，加载时调用 `p.Inbox.Init(p.Updater)`，懒加载转正时保留事件队列和监听冷却时间。
+信箱只有 `p.Inbox.Pending()` 可以在玩家锁外调用。已有扫描任务的实例在后续扫描中跳过，普通 UID 业务不阻止信箱消费。
+
+心跳、回收和停服保存直接使用扫描到的玩家实例，与 `Background` 共用回调执行和提交逻辑。心跳按顺序传入 `heartbeat`、`flushInbox`，
+停服保存传入 `disconnect`、`offline`、`flushInbox`。回收和停服保存都在 `Release` 完成后、解锁前尝试卸载。
+断线、离线、到期踢人和停服补发下线事件产生的修改，与本轮信箱处理结果一起提交。没有待处理事件的状态迁移也会提交。
+`Reset` 失败会跳过业务并保留待处理事件。批写失败时，Updater 在下次 Reset 重试残留批次，已派发的监听不会重放。
+
+`Inbox.Flush()` 每次只消费一批。若监听、提交或 Release 期间又有事件入队，此前的失败次数加上本轮仍未达到 `Options.ReleaseLimit`
+时返回 `ErrInboxPending`，保留玩家等待下一次回收或停服保存。达到上限后仍须成功提交和卸载，
+卸载成功时清空本轮新增的待处理事件并记录告警。`Reset`、业务回调、`Submit` 或 `Unload` 失败均保留玩家。
 
 ### 优雅关闭
 
-1. 进程进入 `phase.Stopping` 后拒绝新访问。装配层在 `EventTypStopping` 调 `Shutdown.Flush()`，此时 scc 尚未取消。
-2. 单玩家访问、批量锁（含排队）、daemon 扫描与已投递的迁移任务均在执行前登记。等占用归零后取快照，补断线、离线事件，再按 `MigrateWorker` 并行释放。
-3. `FlushTimeout` 只限制等待在途工作的时间。若还有占用，批量锁的目标可能尚未入队或正在临时让锁，整批延后保存：首轮带着占用让位（最终事件 `RetryBusy`）。scc 取消后，daemon 的 `sweep` 排空迁移队列，等归还，再对仍在管理器里的玩家补存。未收到事件时由 `sweep` 自己发起首轮保存。补存和实际写库没有强制超时。
-4. 有对象没能释放（数据库不可用、加载未完成等）时**不设时限**：每隔 `FlushRetryInterval` 对仍在管理器里的对象再释放一轮，直到全部释放或经 `Shutdown.Force()` 强制收尾。数据库短暂断开不再丢玩家数据。首轮保存和兜底残扫两条路径都走这一套。
-5. 排空检查走 `Shutdown.Progress()`（见「停服运维六接口」）：终态取进度流最终事件的镜像，现场值（管理器剩余/残留队列/未解决计数）按 `CheckShutdown` 口径采样。`Flush.Failed` 保留首次快照，采样的 `Failed` 只列此刻仍未释放的对象及原因，两组明细都含加载中对象。`Locked` 是 `Remaining` 的子集。
+1. 运维调用 `Shutdown.Flush()` 发起一轮保存。系统停服时，`yyds.Module.Close()` 调用 `Shutdown.OnStopping()`，接手正在执行的保存，或直接启动一轮。已成功则跳过保存。
+2. Flush 先取消结算脚本（通过 `Go/Ticker` 启动），等脚本退出、`Shutdown.Occupied.Get()` 归零后再获取玩家快照，由独立执行池调用 `flush(p)` 补下线事件、落库并移出管理器。等待脚本或请求超时，本轮直接失败，跳过玩家保存。
+3. 玩家保存失败时，未完成的数据库操作留在各自的 Updater 队列中。Flush 按间隔重试剩余玩家。
+4. 尚未释放的玩家留在管理器中，同一轮内按 `FlushRetryInterval` 重试。若本轮失败，`Module.Close()` 返回错误，进程保持在 `Stopping`，等待下一次退出信号或 `cosgo.Close()`。每轮重新计算 `FlushTimeout`，已释放的玩家不会重复保存。
+5. daemon 在扫描、投递和取得玩家锁后检查 `Shutdown.Healthy()`。停服开始后停止新一轮扫描和投递，跳过积压的扫描任务，进入 Failed 或 Reset 也不恢复。已接收的同步和异步业务继续执行，停服保存等待同一把玩家锁。全局 SCC 取消后，daemon 调用 `backgrounds.stop()` 等待执行池退出并清理积压任务和登记。
 
-#### 发起与进度流
+`Shutdown.Occupied` 统计在途玩家数据操作。RPCX 入口不计数。无论请求来自内网还是客户端，`Get/Caller`、`Load/Login` 和 `Locker` 分别在 `get`、`load` 和 `newBatch` 的准入检查前登记，退出时归还。批量锁按批次计数，覆盖排队、等锁和 `done` 回调。嵌套操作独立计数。
+
+`Background` 的同步和异步业务在排队或等锁前独立登记，加载时不重复计数。心跳、回收和停服保存不计入。已登记的操作不能同步等待本轮 Flush 完成，否则会等待自身退出。
+
+**`FlushTimeout` 是每次 Flush 的调度预算。** 脚本和请求收尾、首次保存、等待和重试共用一个截止时间。到期后停止派发新玩家和重试，等已开始的保存结束后再判定结果。全部释放则为 `Success`，还有未释放或未派发的玩家则为 `Failed`。运维可在进程仍运行时通过 `Reset` 后再发起 `Flush`。等待玩家锁或数据库写入可能让实际耗时超过预算。
+
+每次保存结束打印一行汇总，例如 `玩家停服保存:total=120 released=118 remaining=2 locked=1 failed=2 elapsed=35s`。
+重试结束后仍有玩家未释放时，逐个打印 `玩家停服保存失败 uid=… reason=…`，包括超时未调度的玩家。
+
+`Shutdown.Report()` 返回本次 Flush 最近一次完成的保存报告。每次重试完成后覆盖上次报告，`Failed` 列出该次未释放玩家的 UID 和原因。
+系统停服失败后可查本轮报告。复位或新一轮开始时清空报告。首次保存完成前、等待脚本或请求超时，`Report()` 返回 `nil`，`shutdown_progress` 省略 `report` 字段。等待超时原因见服务端日志。
+
+### 结算脚本(业务后台任务)
+
+**项目里的后台脚本(结算巡检、订单扫描之类)一律优先用关机模块提供的入口**,不要裸起 goroutine:
 
 ```go
-progress, ok := players.Shutdown.Flush() // 关服权限：一轮一次，首个调用者拿到
+yyds.SGO(func(ctx context.Context) { … })                     //一次性脚本
+yyds.Ticker(5*time.Second, func(ctx context.Context) { … })   //轮次脚本,返回 CancelFunc
+// 等价:yyds.Shutdown.Go(...) / yyds.Shutdown.Ticker(...)
 ```
 
-- 关服权限就是对关门标志做 CAS，**不保证调用者唯一**：拿到权限的调用者返回 `(progress, true)`，其余返回 `(nil, false)`——不等、不读流、不拿结果。正常只会发起一次（信号路径上是 `EventTypStopping` 的监听器），谁来发起都行；运维脚本自己发起时自己保存和处理这条流
-- 调用方不被阻塞：保存跑在另一个协程里。关门同时就是门——`Serviceable`/`Available`/`Started`、后台任务轮次从此一律拒绝新访问，不依赖 `phase.Stopping`（接口在信号之前发起时靠它关）
-- 进度流每轮结束投一件 `RetryEvent`，首轮保存结束前投最终事件（带 `Report`）然后关闭。**只能有一个读者**，取走即没。容量 100，投递永不等待，满了丢最旧的一件，最终事件一定排在最后
-
-最终事件看结果：
-
-| | |
-|---|---|
-| `RetrySuccess` | 全部释放 |
-| `RetryForced` | 强制收尾，没保存的对象在 `Report.Failed`（丢失名单） |
-| `RetryFail` | 没存完就不再重试（重试间隔为零），余下的交给退出前的残扫 |
-| `RetryBusy` | 还没起轮：等在途归还超时或被强制截断，让位给退出前的残扫 |
-
-每件的 `Error` 是这一轮未释放对象里**出现最多的那个原因**（`RetrySuccess` 为 nil）：写失败的回原始错误；状态不允许释放的回 `ErrNotReleasable`（包装后带状态名，`errors.Is` 可判）；在途未归还的回 `ErrInFlight`。
-
-进度流只覆盖首轮保存。残扫在 `scc.Cancel` 之后，那时流已关闭，只能看日志。
-
-#### 汇总日志
-
-进程退不出去时，等待期间每隔一个重试间隔留一行汇总（`Alert`），运维工具据此判断原因：
-
-```text
-玩家停服保存:total=120 released=0 remaining=120 locked=0 failed=120 occupied=3 elapsed=30s
-玩家停服保存重试:shutdown-retry=busy round=0 remaining=3 elapsed=30s reason="在途请求未归还"
-玩家停服保存重试:shutdown-retry=fail round=3 remaining=12 elapsed=35s reason="connection refused"
-玩家停服保存重试:shutdown-retry=success round=5 elapsed=25s
-玩家停服保存重试:shutdown-retry=forced round=8 remaining=4 elapsed=1m40s reason="connection refused"
-```
-
-- 状态取 `shutdown-retry=`（枚举 `RetryState` 的小写）：`busy` 还没起轮，在等在途占用归还；`fail` 这一轮之后仍有对象没释放，继续重试；`success` 全部释放；`forced` 强制收尾，仍有对象没释放
-- `round` 轮次；`remaining` 这一行时仍未释放的对象数（`busy` 为在途占用数，等的就是它）；`elapsed` 自停服保存流程起点起算；`reason` 同进度流的 `Error`，只留出现最多的那一个
-- 每轮结果同时进两处：首轮保存的进度流（每轮一件）和这里的汇总行。残扫在进度流关闭之后，只有汇总行
-- 首轮逐玩家打 `Players.release uid:…,err:…` 明细，之后的轮每轮只有这一行；首轮一轮就全部释放的只有「玩家停服保存:」那行
-- `busy` 有两个来源：首轮保存等在途归还超时（最终事件，`round=0`）；残扫与停服准备里等在途归还（只有汇总行，`round` 为已等待的间隔数）。归还即结束，不等满当前间隔
-
-强制收尾 `players.Shutdown.Force()`：只置位不复位，置位入口由调用方（运维接口）决定。语义是**做完手上这一轮**——标志落在轮间等待里就再起一轮；之后不再等待，带着剩余对象返回，兜底残扫不再起轮。等在途归还的等待同样提前结束，在途请求还持着锁的对象不强等，记为「在途请求未归还」。没保存成功的对象随进程退出丢失，最终事件（`RetryForced`）的 `Report.Failed` 是丢失名单。
-
-`FlushRetryInterval` 为零或负数时不重试，保留原行为：首轮只试一次，随后的兜底残扫再试一次，等待在途归还时不留汇总行。强制收尾照常生效。
-
-自由后台任务（框架管道之外碰玩家数据的协程）用 `Shutdown.Go(f)` 异步执行、`Shutdown.Ticker(interval, f)` 按轮定时执行——这是**唯一**需要调用方感知停服的入口。
-每轮都要先登记再判阶段，已进入的任务直到返回才解除占用。长期循环应按轮登记，不能把等待进程取消的整个循环计入在途。
-批量锁等框架管道的停服感知已内化（`Locker` 从投递到归还全程计占用），不要再拿 `Go` 去包它们。
-没有玩家容器的进程同样等待已登记任务。维护期间内部任务仍可运行。
+- 脚本跑在 `Shutdown` 自己的 scc 组里。**ctx 被取消时脚本应尽快返回**，为玩家保存留出时间。
+- 脚本注册和 Flush 关门使用同一把锁。先注册成功的脚本由 Flush 等待收尾。关门后 `Go` 返回 false，`Ticker` 返回空取消函数，不再启动协程。
+- 框架管道(批量锁、玩家访问、daemon 扫描)的停服感知已内化,不要拿 `Go` 去包它们。
 
 ### 停服运维六接口
 
-运维停服流程（拉网关闸→等就绪→保存→查排空→关服，强退兜底）每一步在框架侧都有一个口子，
-gomcp 六工具一一对应；流程编排本身是运维侧的事。实现统一挂在全局
-`var Shutdown = &shutdown{}`（指针：根包别名 `yyds.Shutdown` 共享同一实例，值拷贝会分家
-atomics），实现留在 players（深度耦合玩家容器、执行池与释放链）：
+运维停服流程(拉网关闸→等就绪→保存→查排空→关服,强退兜底)每一步在框架侧都有一个口子,
+gomcp 六工具一一对应，`yyds.Shutdown` 与 `players.Shutdown` 共享同一个实例。
+状态机:`None`(正常运行,唯一可注册脚本的态)→`Flushing`→`Success|Failed`;`Failed`→`Reset`→可再 Flush。
 
 | 接口 | 语义 |
 |---|---|
-| `yyds.Shutdown.Flush()` | 拉闸+保存：自己的闸（`closing`，**不是** phase 维护），只处理数据不关进程 |
-| `yyds.Shutdown.Occupied()` | 就绪查询：请求入口（handlerCaller，门禁判断之前计数）在途数，归零即就绪。根包收口接线 context 计数（players 不能反向 import context 成环，func 字段注入，与 Unresolved 同款） |
-| `yyds.Shutdown.Progress()` | 排空检查：首轮保存是否成功 |
-| `yyds.Shutdown.Close()` | 关闭服务器（`cosgo.Close`，自适应：跳过 Flush 直接 Close 也正确） |
-| `yyds.Shutdown.Force()` | 强制收尾：做完手上这一轮即回，丢失名单在 `Report.Failed` |
-| `yyds.Shutdown.Reset()` | 反悔：Flush 之后不想关服了，放闸再武装 |
+| `yyds.Shutdown.Flush()` | 拉闸并保存数据，进程继续运行。调度预算 `FlushTimeout` 耗尽后停止派发和重试，等待在途保存结束 |
+| `yyds.Shutdown.Occupied.Get()` | 查询在途玩家数据操作数，含排队和等锁中的操作 |
+| `yyds.Shutdown.Progress()` | 返回当前状态，与 `Status()` 相同。`success` 表示已排空，保存明细见 `Report()` |
+| `yyds.Shutdown.Close()` | 仅在保存成功后异步发起关机，返回值表示本次请求是否已受理。模块关闭失败后可以重试。 |
+| `yyds.Shutdown.Force()` | 直接调用 `os.Exit(1)` 终止进程，跳过保存、模块关闭和 defer。未保存的数据和未刷盘的日志可能丢失 |
+| `yyds.Shutdown.Reset()` | 仅在进程进入 `Stopping` 前允许从 `Failed` 复位并重试。`Stopping` 和 `Stopped` 阶段拒绝复位，保留失败状态和报告 |
 
-- **Flush** 一轮一次（CAS 关服权限）：置位即拒绝新请求与后台任务轮次（客户端入口回
-  `ErrServerClosed`），已获准在途做完；等在途→全量释放→按间隔重试（不设时限，见「优雅
-  关闭」）。进度流每轮一对，Reset 之后再 Flush 是新一轮，互不串台
-- **Progress** 纯读：终态=进度流最终事件镜像（state/round/remaining/reason/report），
-  现场值（管理器剩余/残留队列/`Unresolved` 计数）按 `CheckShutdown` 口径采样。判据：
-  `state=success` 且 remaining/residual/unresolved 全零即排空；`running` 表示仍在保存
-- **Reset** 前置：本轮已出结果（报告就位）且进程仍在服务（phase 到 Stopping 即拒）。
-  放闸后客户端恢复可入、后台任务开新轮次，已释放玩家重新登录时从库重建。保存异常中止
-  （报告留空）的轮次拒绝 Reset——那是需要人看的现场
-- **Close** 阻塞直至退出完成（执行者走完全部停服序）；调用方要先回包再停（如 MCP 工具）
-  应另起协程触发
-- Flush 之后只有两条路：`Close` 关服或 `Reset` 反悔；停服流程启动（Close/信号）后不可反悔
-- READY 口径（排空即就绪）达成后玩家已全部释放，GM/内网查玩家只能查库；此前典型等待为
-  数个 daemon 心跳周期
+- 每轮只有一个调用方能发起 Flush。成功后可 Close，失败后可 Reset 再试或 Force 强退。
+- `shutdown_force` 可在任何状态下强退，进程可能在 MCP 响应送达前退出。
+- 在 Linux 上，`kill PID` 默认发送 `SIGTERM`。正在关机时重复发送不会并发保存。收到失败告警后再次发送可重试失败的模块。`kill -9 PID` 会立即终止进程，未保存的数据可能丢失。
+- Success 口径达成后玩家已全部释放,GM/内网查玩家只能查库
 
 ### 退出自检
 
-（已移除，2026-12-24）原 `yyds.ShutdownCheck` 退出自检行机制随停服六接口定稿删除：项目侧
-零接线（从未生效），退出时点的结论行由宿主自己的停服编排产出；信号前的运维判读走
-`Shutdown.Progress()`。
+（已移除,2026-12-24 两轮:先是随停服六接口定稿删除项目侧零接线的 `yyds.ShutdownCheck`;
+同日调度器收口后退出结论行完全归宿主停服编排(项目侧 Coordinator),框架侧判读口=`Shutdown.Status()`。）
 
 ## 配置参数
 
@@ -308,21 +315,22 @@ atomics），实现留在 players（深度耦合玩家容器、执行池与释�
 players.Options.Heartbeat      = 5    // 守护协程扫描间隔（秒）
 players.Options.ConnectedTime  = 120  // Connected 状态无心跳超时（秒）
 players.Options.DisconnectTime = 120  // Disconnect 状态超时（秒）
-players.Options.OfflineTime    = 60   // Offline 状态进入回收站超时（秒）
+players.Options.OfflineTime    = 60   // 首次回收前的离线时间（秒）
 players.Options.MemoryPlayer   = 2000 // 常驻内存玩家数量
 players.Options.MemoryRelease  = 100  // 回收触发余量，缓存 >= MemoryPlayer + MemoryRelease 时开始清理
 players.Options.ReleaseBatch   = 100  // 每个 tick 释放一批的大小
-players.Options.FlushTimeout   = 30 * time.Second // 等待占用归零上限
-players.Options.FlushRetryInterval = 5 * time.Second // 停服释放失败的重试间隔（零/负不重试）
-players.Options.MigrateWorker  = 4    // 状态迁移执行池并发度
-players.Shutdown.Force()               // 强制收尾：做完手上这一轮后不再等待，见「优雅关闭」
-players.Shutdown.Flush()               // 发起停服保存(拉闸+数据,不关进程)：(进度流, 是否拿到关服权限)，见「优雅关闭」
+players.Options.ReleaseLimit   = 3    // 此前失败次数加本轮达到该值时，新事件不再推迟释放
+players.Options.FlushTimeout   = 30 * time.Second // 调度预算，含脚本收尾、首次保存和重试
+players.Options.FlushRetryInterval = 5 * time.Second // 保存失败的重试轮间隔
+players.Options.MigrateWorker  = 4    // 后台和独立停服执行池各自的并发度
+yyds.Shutdown.Force()                 // 立即以退出码 1 终止进程
+yyds.Shutdown.Flush()                 // 发起停服保存(拉闸+数据,不关进程)，见「停服运维六接口」
 ```
 
-批量锁那条队列的深度与排队超时**不是配置项**（`manage.go` 里的 `batchCap` / `batchTimeout`）——
-它们不是需要按项目调的旋钮：队列深度纯粹是突发吸收能力，调大无风险也无收益；排队超时的语义是
-「愿意在队列里排多久」而不是「任务最多跑多久」，调大只是把「快速失败」换成「客户端干等」。
-而真正想提吞吐的人会盯上的那个旋钮——worker 数——恰恰不是选项，单 worker 就是防 ABBA 机制本身。
+`batchLock` 容量固定为 1，从取得批量操作资格到释放玩家锁、执行完 `done` 回调，全程只允许一批执行。
+排队最多等待 5 秒，超时返回 `await.ErrTimeout`。这 5 秒只用于排队，取得资格后不再计时。
+正常 Flush 允许已准入的批次收尾。全局 SCC 取消时，仍在排队或等待玩家锁的批次会归还已取得的锁，
+跳过业务和收尾回调，返回 `ErrServerClosed`。已经开始的业务回调会继续执行到返回。
 
 `MigrateWorker` 的瓶颈在**数据库**而不是 CPU（`released` 每个玩家一次 BulkWrite），
 别按核数设，按库扛得住多少并发写来设；停服时的全量落库用的也是这个值。
@@ -333,12 +341,13 @@ players.Shutdown.Flush()               // 发起停服保存(拉闸+数据,不�
 players/
 ├── default.go     // 入口，Start/Get/Load/Login/Locker 等公开 API
 ├── manage.go      // 玩家管理器 + 单玩家取用（get / load）
+├── background.go  // 按 UID 或玩家实例执行请求，统一管理锁、提交、清理和卸载
+├── background_pool.go // 异步执行池、业务登记、扫描任务去重
 ├── batch.go       // 批量锁：同时取得多个玩家（context.Mutex 的底座）
 ├── service.go     // 可服务性判定（启动状态 + 维护开关）
-├── daemon.go      // 守护协程：扫描收集状态迁移，退出时残扫（sweep）
-├── migrate.go     // 状态迁移执行池（daemon 只收集，迁移在这里跑）+ 停服释放
-├── shutdown.go    // 停服保存：关服权限、进度流、重试、强制收尾、停服准备
-├── check.go       // 退出核对采样（CheckShutdown）
+├── daemon.go      // 守护协程、状态迁移和卸载
+├── recycling.go    // 扫描玩家、计算回收名额、轮转生成任务
+├── shutdown.go    // 停服调度器：状态机、脚本组收尾、独立保存池、重试与超时
 ├── preload.go     // 启动时预加载活跃玩家
 ├── options.go     // 配置参数
 ├── events.go      // 生命周期事件定义

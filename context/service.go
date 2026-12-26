@@ -22,7 +22,6 @@ import (
 所有接口都必须已经登录
 使用updater时必须使用playerHandle.data()来获取updater
 */
-var occupied atomic.Int64
 var Service = server.Service(gwcfg.ServiceTypeGame, handlerCaller, handlerFilter)
 var Serialize func(c *Context, reply *Message) ([]byte, error) = serializeDefault
 
@@ -34,9 +33,9 @@ func NewService(name string) *registry.Service {
 	return server.Service(name, handlerCaller, handlerFilter)
 }
 
-// Occupied 返回当前在途请求数(handlerCaller 在任何门禁判断之前计数,含即将被拒的)
+// Occupied 返回在途玩家数据操作数，包含排队中的后台业务。
 func Occupied() int64 {
-	return occupied.Load()
+	return players.Shutdown.Occupied.Get()
 }
 
 func Register(i interface{}, prefix ...string) {
@@ -87,15 +86,11 @@ var handlerFilter server.HandlerFilter = func(node *registry.Node) bool {
 }
 
 var handlerCaller server.HandlerCaller = func(node *registry.Node, sc *cosrpc.Context) (reply any, err error) {
-	//在途请求计数
-	occupied.Add(1)
-	defer occupied.Add(-1)
-
 	//Config 在入口一次性取整份快照:请求内 Payload/Process/ITypes 同世代(见 Context.Config 注释)
 	c := &Context{Context: sc, Config: config.Load()}
 	path := c.ServiceMethod()
 	if !gwcfg.HasServiceMethod(path) {
-		return c.handle(node) //内网通信不启用玩家数据
+		return c.handle(node) // 内网请求按需访问玩家数据
 	}
 
 	//到这里说明是客户端请求(内网 RPC 已在上面 return),先判服务器能否提供服务:
@@ -140,7 +135,7 @@ var handlerCaller server.HandlerCaller = func(node *registry.Node, sc *cosrpc.Co
 		if p.Error != nil {
 			return p.Error
 		}
-		//Status 是原子 CAS 状态机(disconnect/offline 的 CAS 在玩家锁内、recycling 在锁外),
+		// daemon 扫描时可以在玩家锁外将 StatusNone 改为 StatusOffline。
 		//持有玩家锁也不能裸读;只读一次存局部变量,两次读之间 daemon 可能已经翻了状态
 		status := atomic.LoadInt32(&p.Status)
 		//拒绝态必须在 KeepAlive 之前判,否则刷新心跳会把踢下线无声撤销

@@ -2,9 +2,7 @@ package players
 
 import (
 	"sync/atomic"
-	"time"
 
-	"github.com/hwcer/cosgo/await"
 	"github.com/hwcer/cosgo/uuid"
 	"github.com/hwcer/yyds/errors"
 	"github.com/hwcer/yyds/players/player"
@@ -17,46 +15,18 @@ import (
 // 并发模型只有一种:每玩家一把互斥锁(Player.Lock/Unlock),业务跑在调用方(rpcx 请求)协程上,
 // 同一玩家串行、不同玩家真并行。跨玩家一律走批量锁(batch.go)。
 //
-// manage 与 w 都由 newManage 一次性建好、之后只读,所以 **manage == nil ⇔ 本进程从没启动过
-// 玩家系统** —— service.go 的可服务性判定就靠这条,不需要另立标记。
-
-var (
-	//manage 玩家管理器,nil 表示本进程没有玩家容器(见 service.go)
-	manage *player.Manage
-	//w 批量锁队列
-	w *await.Await
-)
-
-// 批量锁队列的两个参数。**刻意不做成配置项** —— 它们不是需要按项目调的旋钮:
-//
-//	batchCap      纯突发吸收能力,调大无风险也无收益。投递是阻塞式(await.Sync 的 c <- msg),
-//	              满了卡住的是投递方,而投递方到这里时已经让出了自己的玩家锁,不持有任何东西
-//	batchTimeout  「愿意在**队列里**排多久」,不是「任务最多跑多久」:await.Message.Wait 的
-//	              CAS 失败(handler 已开跑)会 Reset 计时器继续等,跑起来的任务不会被打断。
-//	              所以超时 ⇔ 任务**一次都没执行**。调大只是把「快速失败」换成「客户端干等」
-//
-// 🔴 真正想提吞吐的人会盯上的那个旋钮 —— worker 数 —— 恰恰**不是选项**:
-// await 的单 worker 就是批量锁的防 ABBA 机制本身,见 newManage。
-const (
-	batchCap     = 128
-	batchTimeout = time.Second * 5
-)
+// manage 为 nil 表示本进程没有玩家容器（见 service.go）。
+var manage *player.Manage
 
 // newManage 创建玩家容器
-//
-// 🔴 **await 只有一个 worker,这不是疏忽而是防死锁机制本身**:批量锁按传入顺序逐个抢锁,
-// 两个批量锁并发、成员集合交叉且顺序相反就是 ABBA。全服所有批量锁排成一队,环就构不成。
-// 所以**不能靠加 worker 提吞吐**(要提就得改成按 uid 排序取锁,那是另一套设计)。
 func newManage() {
-	w = await.New(batchCap, batchTimeout)
 	manage = player.NewManage()
 }
 
 // get 只获取在线玩家。公开入口见 Get
 func get(uid string, handle player.Handle) error {
-	//先登记再判阶段。否则通过 Available 后被挂起的调用会被停服保存漏掉。
-	Shutdown.occupied.Add(1)
-	defer Shutdown.occupied.Add(-1)
+	Shutdown.Occupied.Add()
+	defer Shutdown.Occupied.Sub()
 	if err := Available(); err != nil {
 		return err
 	}
@@ -74,6 +44,11 @@ func get(uid string, handle player.Handle) error {
 	if p.Denied(atomic.LoadInt32(&p.Status)) || p.Updater == nil || !p.Updater.Loaded() {
 		return errors.ErrNotOnline
 	}
+	return withRequest(p, handle)
+}
+
+// withRequest 由调用方持有玩家锁。即使 Reset 失败或回调 panic 也要在解锁前 Release。
+func withRequest(p *player.Player, handle player.Handle) error {
 	defer p.Release()
 	if err := p.Reset(); err != nil {
 		return err
@@ -90,13 +65,17 @@ func get(uid string, handle player.Handle) error {
 //
 // lazy 与 Player.Loading / updater.Loading 的同名参数同义。
 func load(uid string, test, lazy bool, handle player.Handle) (err error) {
-	//同 get，覆盖 acquire、Loading 和归还玩家的全过程。
-	Shutdown.occupied.Add(1)
-	defer Shutdown.occupied.Add(-1)
+	Shutdown.Occupied.Add()
+	defer Shutdown.Occupied.Sub()
 	if err = Available(); err != nil {
 		return err
 	}
-	r, err := acquire(uid, test)
+	return loadAdmitted(uid, test, lazy, handle)
+}
+
+// loadAdmitted 仅供已通过准入检查的请求和已登记的后台业务调用。
+func loadAdmitted(uid string, test, lazy bool, handle player.Handle) error {
+	r, err := acquire(uid, test, nil)
 	if err != nil {
 		return err
 	}
@@ -104,43 +83,56 @@ func load(uid string, test, lazy bool, handle player.Handle) (err error) {
 	if err = prepare(r, lazy); err != nil {
 		return err
 	}
-	defer r.Release()
-	if err = r.Reset(); err != nil {
-		return err
-	}
-	return handle(r)
+	return withRequest(r, handle)
 }
 
 // acquire 取得 uid 的玩家锁位,返回时**已持有该玩家的锁**(调用方负责 Unlock)。
 // 玩家在内存就用现成的(先判拒绝态);不在内存放入一个新对象。数据由 prepare 负责。
 // Load / Login 与批量锁共用这一份,两条路「不在内存」的处理从此一致。
-func acquire(uid string, test bool) (*player.Player, error) {
+// lock 仅用于已在内存的玩家。单玩家传 nil 正常等锁，批量锁传可取消的取锁函数。
+func acquire(uid string, test bool, lock func(*player.Player) error) (*player.Player, error) {
 	//🔴 uid 合法性必须在这里挡:漏掉的后果不是报错而是**静默**——任何一个字符串都会在 Manage
 	//里种下一个对象,占着内存等 daemon 回收,而调用方以为自己操作成功了
 	if !uuid.IsValid(uid) {
 		return nil, errors.ErrArgEmpty
 	}
-	r := player.New(uid, test)
-	r.Lock()
-	if i, loaded := manage.LoadOrStore(r.Key(), r); loaded {
-		i.Lock()
-		r.Unlock()
-		r = i
-		//已在内存的也要判拒绝态:Released 的对象 Updater 已被卸载、Terminated 的已被踢。
-		//📌 判的**不是**"在不在线":Denied 只含 Locked/Released/Terminated(见 player/status.go),
-		//离线的 None/Disconnect/Offline 一律放行。错误码叫 ErrNotOnline 是历史叫法,
-		//实际语义是"这个对象暂时不能操作(正在加载 / 已卸载 / 已被踢)"
-		if r.Denied() {
-			r.Unlock()
+	key := uid
+	if test {
+		key = player.New(uid, true).Key()
+	}
+	for {
+		p, ok := manage.Load(key)
+		if !ok {
+			fresh := player.New(uid, test)
+			fresh.Lock()
+			var loaded bool
+			p, loaded = manage.LoadOrStore(key, fresh)
+			if !loaded {
+				fresh.KeepAlive(0)
+				return fresh, nil
+			}
+			fresh.Unlock()
+		}
+		if lock == nil {
+			p.Lock()
+		} else if err := lock(p); err != nil {
+			return nil, err
+		}
+		status := atomic.LoadInt32(&p.Status)
+		if !p.Denied(status) {
+			return p, nil
+		}
+		// 到达时已经进入 Unload，等到锁时旧实例可能已移出管理器。
+		// 仅在业务尚未开始且旧实例已正常卸载时重新查找，拒绝态仍直接返回。
+		released := status == player.StatusReleased && p.Updater == nil
+		p.Unlock()
+		if !released {
 			return nil, errors.ErrNotOnline
 		}
-	} else {
-		//新对象必须补一次心跳:player.New 不设 heartbeat(恒 0),而 daemon 按
-		//Heartbeat()<offlineTime 判回收、内存压力下又按 heartbeat 升序决定先放谁——
-		//不刷的话它是全场最先被释放的对象。preload 同款做法。
-		r.KeepAlive(0)
+		if current, _ := manage.Load(key); current == p {
+			return nil, errors.ErrNotOnline
+		}
 	}
-	return r, nil
 }
 
 // prepare 保证玩家有可用的 Updater(调用方持锁):lazy=true 至少懒加载(已有 Updater 的不动);

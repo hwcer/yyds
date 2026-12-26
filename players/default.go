@@ -11,9 +11,8 @@ import (
 )
 
 var (
-	playersOnline    atomic.Int32 //在线人数
-	playersMemory    atomic.Int32 //当前缓存总量(含离线未释放),daemon 每 tick 刷新
-	playersRecycling map[string]*player.Player
+	playersOnline atomic.Int32 //在线人数
+	playersMemory atomic.Int32 //当前缓存总量(含离线未释放),daemon 每 tick 刷新
 )
 
 func Start() error {
@@ -32,6 +31,7 @@ func Start() error {
 		Options.ReleaseBatch = 100
 	}
 	newManage()
+	backgrounds.start()
 	scc.CGO(daemon)
 	return loading()
 }
@@ -42,7 +42,7 @@ func Online() int32 {
 }
 
 // Memory 内存中的玩家对象总数,含掉线未释放的缓存
-// 与 Options.MemoryPlayer / MemoryRelease 对照可判断回收站是否已开始清理
+// 与 Options.MemoryPlayer / MemoryRelease 对照可判断是否达到首次回收阈值
 func Memory() int32 {
 	return playersMemory.Load()
 }
@@ -166,14 +166,6 @@ func Login(uid string, test bool, meta map[string]string, handle player.Handle) 
 // 回调里拿到的是 player.Locker:每个玩家都有 Updater,不在内存的以懒加载建(不预拉)——
 // **读玩家数据时要假设玩家不在线**:读前 Select + Data,扫描报错,完整契约见 player.Locker 接口上的说明。
 func Locker(uid []string, args any, handle player.LockerHandle, done ...func()) (any, error) {
-	if err := Available(); err != nil {
-		return nil, err
-	}
-	//排队段计入占用:批量锁经 await 单 worker 队列,从投递到实际执行之间有排队
-	//间隔——停服准备/首轮保存等占用归零,等的必须是完整区间(F9;batch.call 内还有
-	//一层计数,嵌套 +1/+1 平衡归零,无害)
-	Shutdown.occupied.Add(1)
-	defer Shutdown.occupied.Add(-1)
 	return newBatch(uid, args, handle, done...)
 }
 

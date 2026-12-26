@@ -1,9 +1,6 @@
 package context
 
 import (
-	"context"
-
-	"github.com/hwcer/cosgo/scc"
 	"github.com/hwcer/logger"
 	"github.com/hwcer/yyds/errors"
 	"github.com/hwcer/yyds/players"
@@ -150,11 +147,8 @@ func (this *Mutex) Lock(uids []string, args any, handle player.LockerHandle, nex
 		}}
 	}
 	reply, err := players.Locker(uids, args, handle, done...)
-	//🔴 取锁整批失败时 done 不会执行,自己的锁还悬在让出状态:
-	//	available() 在 newBatch 之前就拒绝、或 await 排队超时(超时 ⇔ 任务从未开跑,
-	//	worker 那边会因 CAS 失败跳过它)—— 这两条路径 batch.call 根本不运行。
-	//	不补的话,外层 players.Get 的 defer p.Unlock() 会解锁一把未锁的 mutex 当场 panic。
-	//	ctx.Player != nil 说明 done 已执行过(失败也可能发生在 handle 内,那时 release 照跑),不能重复恢复
+	// 准入失败、排队超时或取锁中止时 done 不会执行，必须在这里锁回自己，
+	// 否则外层 players.Get 会解锁未持有的 mutex。业务回调已开始时由 done 锁回。
 	if self != nil && this.ctx.Player == nil {
 		resetErr = this.ctx.lockBack(self)
 	}
@@ -171,7 +165,7 @@ func (this *Mutex) Lock(uids []string, args any, handle player.LockerHandle, nex
 // 📌 与 Lock 不同,**不让出自己那把锁**,也不需要:取锁跑在另一个协程上,当前请求不等它,
 // 构不成"攥着自己的去抢别人的"那种环。
 //
-// ⚠ **取锁阶段整批成败**：uids 里任何一个取不到锁（非法 uid / 拒绝态 / await 超时），
+// ⚠ **取锁阶段整批成败**：uids 里任何一个取不到锁（非法 uid / 拒绝态 / 排队超时 / 全局 SCC 取消），
 // 整个任务都不会执行 —— 包括那些本来没问题的玩家。调用方拿不到这个错误
 // （fire-and-forget），所以下面必须留痕：不打日志的话，现象是"偶尔就是没同步"，
 // 而服务端一行记录都没有。
@@ -180,12 +174,7 @@ func (this *Mutex) Async(uids []string, args any, handle player.AsyncHandle, don
 		handle(locker, args)
 		return nil, nil
 	}
-	//停服感知由 Locker 内部登记承担(newBatch 从投递到归还全程计占用,含排队段,F7)。
-	//本协程投递(SGO 调度)到 Locker 登记之间只有微秒级缝隙:门已关时 Locker 回
-	//ErrServerClosed,由下面的 Alert 留痕,任务不执行——不再外裹 GoTask 双重登记
-	scc.SGO(func(ctx context.Context) {
-		if _, err := players.Locker(uids, args, lh, done...); err != nil {
-			logger.Alert("Mutex.Async 取锁失败,任务未执行:uids=%v,err=%v", uids, err)
-		}
-	})
+	if !players.LockerAsync(uids, args, lh, done...) {
+		logger.Alert("Mutex.Async 投递失败:uids=%v", uids)
+	}
 }

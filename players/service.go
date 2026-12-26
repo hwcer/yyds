@@ -44,9 +44,10 @@ var (
 //
 // 生命周期跟随 cosgo phase(2026-12-22 F3 起不再自设状态位);manage 判空保留
 // 「玩家容器」语义——social/world 这类进程即便进程级 Started,玩家系统也是没起过的。
-// 已发起停服保存(Shutdown.Flush)后为假:门关了就不再接新访问。
+// 已发起停服保存(Shutdown.Flush,状态离开 None)后为假:门关了就不再接新访问,
+// 直到进程退出——Reset 只是允许再 Flush,不恢复运行态(后台脚本已经关了)。
 func Started() bool {
-	return manage != nil && phase.Serviceable() && !Shutdown.closing.Load()
+	return manage != nil && phase.Serviceable() && Shutdown.Status() == ShutdownStatusNone
 }
 
 // Creatable 创角开关(即通常说的"是否开放注册"):不传参只查询,传参则置位后返回新值
@@ -74,8 +75,8 @@ func Creatable(v ...bool) bool {
 // EventTypLoaded 就置好了 manage,后启动模块的访问照常,等 phase.Started 会卡死启动
 // 序列;Stopping 起拒绝**新**访问——已在途的调用由停服保存等它自然收尾,不是这里放行。
 //
-// 已发起停服保存(Shutdown.Flush)后同样拒绝:信号路径上 phase 已经拒了,这里是重复;
-// 接口在信号之前发起时,门就靠它关(批量锁、后台任务都从这过)。
+// 已发起停服保存(Shutdown.Flush,状态离开 None)后同样拒绝:信号路径上 phase
+// 已经拒了,这里是重复;接口在信号之前发起时,门就靠它关(批量锁等从这过)。
 func Available() error {
 	//没有玩家容器的进程:再往下就是 manage 的空指针崩溃。回明确错误,
 	//让调用方(通常是误注册进这类服务的 Player 级路由)拿到一句能看懂的话。
@@ -85,7 +86,7 @@ func Available() error {
 	if !phase.Available() {
 		return errors.ErrServerClosed
 	}
-	if Shutdown.closing.Load() {
+	if Shutdown.Status() != ShutdownStatusNone {
 		return errors.ErrServerClosed
 	}
 	return nil
@@ -97,14 +98,14 @@ func Available() error {
 // 让请求半推半就地进到业务里 —— 关闭过程中放进来的请求会一边加载玩家、一边被
 // 保存释放掉。
 //
-// 已发起停服保存(Shutdown.Flush)后同样拒绝:信号路径上 phase 已经拒了,这里是重复;
-// 接口在信号之前发起时,门就靠它关。
+// 已发起停服保存(Shutdown.Flush,状态离开 None)后同样拒绝:信号路径上 phase
+// 已经拒了,这里是重复;接口在信号之前发起时,门就靠它关。
 func Serviceable() error {
 	//无玩家容器的进程也以进程阶段为准。只有访问玩家数据才需要容器。
 	if !phase.Serviceable() {
 		return errors.ErrServerClosed
 	}
-	if Shutdown.closing.Load() {
+	if Shutdown.Status() != ShutdownStatusNone {
 		return errors.ErrServerClosed
 	}
 	if phase.Maintain() {
